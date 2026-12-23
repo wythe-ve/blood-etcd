@@ -1,5 +1,6 @@
 Package {
     name: "etcd"
+    toolchain: "0.0.21"
     ffi: Ffi {
         symbols: [
             "etcd_tls_connect"

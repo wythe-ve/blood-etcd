@@ -1,5 +1,6 @@
 Package {
     name: "etcd"
+    toolchain: "0.0.21"
     version: "0.1.0"
     src: "src"
     deps: [

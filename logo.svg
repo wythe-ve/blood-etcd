@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">blood-etcd — a ruby drop made of three stacked revisions</title>
+  <defs>
+    <linearGradient id="ruby" x1="0" y1="0" x2="0.9" y2="1">
+      <stop stop-color="#ff7750"/>
+      <stop offset=".5" stop-color="#fa304f"/>
+      <stop offset="1" stop-color="#cb124d"/>
+    </linearGradient>
+    <linearGradient id="shade" x1="0" y1="0" x2="1" y2=".75">
+      <stop stop-color="#c31a50"/>
+      <stop offset="1" stop-color="#800f46"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#ruby)" d="M128 10C112 36 76 73 57 101l71 32 71-32C180 73 144 36 128 10Z"/>
+  <path fill="#ff9575" d="M128 10C112 36 76 73 57 101l29-7Z"/>
+  <path fill="url(#shade)" d="m128 133 71-32c-19-28-55-65-71-91l42 84Z"/>
+  <path fill="#f02a50" d="M50 112c-7 13-11 26-11 40l89 40 89-40c0-14-4-27-11-40l-78 35Z"/>
+  <path fill="url(#shade)" d="M128 147v45l89-40c0-14-4-27-11-40Z"/>
+  <path fill="#df164b" d="M40 167a89 89 0 0 0 176 0l-88 40Z"/>
+  <path fill="url(#shade)" d="M128 207v35a89 89 0 0 0 88-75Z"/>
+  <circle cx="128" cy="90" r="15" fill="#fff5e9"/>
+  <path fill="#fff5e9" d="m122 100-4 18h20l-4-18Z"/>
+</svg>
