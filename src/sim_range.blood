@@ -1,0 +1,187 @@
+/// Inject at the Range RPC boundary. Etcd.Memory supplies the entire sorted
+/// reference image and all mutations, not the scanner's cursors or counters.
+namespace etcd
+
+@derive(Copy)
+priv enum Cut { Steady, Chunk, Probe, Opposite, Endless, CountExhausted }
+
+priv struct Peer {
+    rows: etcd.pb.RangeResponse,
+    cut: Cut,
+    started: bool = false,
+    first: Option<u64> = .None,
+    narrowed: bool = false,
+    compactions: u64 = 0,
+}
+
+// Change a row already returned if possible. The old bytes remain valid but
+// their mod revision and version must not survive into the new page.
+priv fn Peer.compact(mut peer: Peer, prefix: str) needs { Etcd } fails { EtcdError } {
+    let index = peer.first.unwrap_or(0)
+    let kv = peer.rows.kvs[index]
+    let checks = [etcd.pb.Compare { key: kv.key.clone(), target: .ModRevision(kv.mod_revision) }]
+    let ops = [etcd.pb.TxnOp.Put { key: kv.key.clone(), value: kv.value.clone() }]
+    let committed = EtcdWrite.txn(checks, ops)?
+    if !committed.succeeded { fail etcd_err(false, 13, "unexpected competing actor during compaction") }
+    peer.rows = EtcdRead.get_page(prefix, .First, std.i64.MAX)?.range
+    peer.started = false
+    peer.first = .None
+    peer.compactions += 1
+}
+
+priv fn Peer.fetch(mut peer: Peer, prefix: str, start: [u8], end: [u8], limit: i64, rev: i64, mode: etcd.pb.RangeMode)
+    -> etcd.pb.RangeResponse needs { Etcd } fails { EtcdError } {
+    let unbounded = std.bytes.eq(end, [0u8])
+    if start.len() == 0 || end.len() == 0 || (!unbounded && !byte_less(start, end)) {
+        fail etcd_err(false, 13, "invalid scan Range bounds")
+    }
+    let values = mode is .Values
+    if peer.cut is .CountExhausted {
+        if !values && rev > 0 { fail etcd_err(false, 8, "count quota exhausted") }
+    } else if values && limit > 1 {
+        peer.narrowed = true
+        fail etcd_err(false, 8, "received message exceeds limit")
+    }
+    let cut = match peer.cut {
+        .Chunk | .Endless => values && peer.first is .Some(_),
+        .Probe => !values && peer.first is .None,
+        .Opposite => !values && peer.first is .Some(_),
+        .Steady | .CountExhausted => false,
+    }
+    if rev != 0 && cut && !peer.rows.kvs.is_empty() && (peer.compactions == 0 || peer.cut is .Endless) {
+        peer.compact(prefix)?
+    }
+    if rev > 0 && rev < peer.rows.header.revision {
+        fail etcd_err(false, 11, "etcdserver: mvcc: required revision has been compacted")
+    }
+    if rev > peer.rows.header.revision || (rev == 0 && peer.started) {
+        fail etcd_err(false, 13, "range lost its snapshot revision")
+    }
+    peer.started = true
+    let page = etcd.pb.RangeResponse { header: peer.rows.header }
+    for i in 0..peer.rows.kvs.len() {
+        let row = peer.rows.kvs[i]
+        if byte_less(row.key.view_of(), start) { continue }
+        if !unbounded && !byte_less(row.key.view_of(), end) { break }
+        page.count += 1
+        if values && page.count <= limit {
+            if peer.first is .None { peer.first = .Some(i) }
+            page.kvs.push(row.clone())
+        }
+    }
+    page.more = values && page.count > limit
+    page
+}
+
+priv fn Peer.read(mut peer: Peer, prefix: str, cursor: PageCursor, limit: i64) -> KeyPage needs { Etcd } fails { EtcdError } {
+    peer.started = false
+    peer.first = .None
+    scan_page(prefix, cursor, limit) { start, end, size, rev, mode =>
+        try peer.fetch(prefix, start, end, size, rev, mode)
+    }?
+}
+
+/// For simulations only: rewrites a row in the supplied Etcd. Use an isolated
+/// Etcd.Memory provider, never a live or shared store.
+pub fn compacting_page(prefix: str, cursor: PageCursor, limit: i64) -> (KeyPage, bool) needs { Etcd } fails { EtcdError } {
+    let peer = Peer { rows: EtcdRead.get_page(prefix, .First, std.i64.MAX)?.range, cut: .Chunk }
+    let page = peer.read(prefix, cursor, limit)?
+    (move page, peer.narrowed && peer.compactions == 1)
+}
+
+priv fn item(n: u64) -> str { std.Uuid { hi: 9, lo: n }.text() }
+
+priv fn fill_range(prefix: str) needs { EtcdWrite } fails { EtcdError } {
+    let puts: Vec<etcd.pb.TxnOp> = []
+    for i in 1u64..8u64 {
+        puts.push(.Put { key: std.bytes.of_str("${prefix}${item(i)}"), value: [i.to_u8()] })
+    }
+    let _ = EtcdWrite.txn([], puts.view_of())?
+}
+
+test "one-row Range retries restart chunk, backward seek and opposite count at a single new revision" {
+    provide { Etcd.Memory } {
+        let prefix = "tasks/"
+        fill_range(prefix)?
+        for (cursor, cut) in [(PageCursor.First, Cut.Chunk), (.Before(item(7)), .Probe),
+                (.Before(item(6)), .Chunk), (.After(item(2)), .Opposite), (.Before(item(5)), .Opposite)] {
+            let peer = Peer { rows: EtcdRead.get_page(prefix, .First, std.i64.MAX)?.range, cut }
+            let actual = peer.read(prefix, cursor, 3)?
+            assert peer.narrowed && peer.compactions == 1
+            let expected = EtcdRead.get_page(prefix, cursor, 3)?
+            assert expected.range.header.revision == actual.range.header.revision
+            assert expected.range.count == actual.range.count && expected.range.more == actual.range.more
+            assert expected.opposite == actual.opposite && actual.range.kvs.len() == 3
+            for i in 0..3 {
+                let old = expected.range.kvs[i]
+                let got = actual.range.kvs[i]
+                assert std.bytes.eq(old.key.view_of(), got.key.view_of()) && std.bytes.eq(old.value.view_of(), got.value.view_of())
+                assert old.mod_revision == got.mod_revision && old.version == got.version
+            }
+        }
+    }
+}
+
+test "a compacting store cannot return a mixed page or spin; count errors must not replay value reads" {
+    provide { Etcd.Memory } {
+        let prefix = "operations/"
+        fill_range(prefix)?
+        let peer = Peer { rows: EtcdRead.get_page(prefix, .First, std.i64.MAX)?.range, cut: .Endless }
+        let repeated = try peer.read(prefix, .First, 25)
+        assert repeated is .Err(e) && e.grpc_code == 11 && peer.compactions == PAGE_COMPACTION_RESTARTS + 1
+        for cursor in [PageCursor.Before(item(7)), .After(item(5))] {
+            let blocked = Peer { rows: EtcdRead.get_page(prefix, .First, std.i64.MAX)?.range, cut: .CountExhausted }
+            let rejected = try blocked.read(prefix, cursor, if cursor is .Before(_) { 3 } else { 25 })
+            assert rejected is .Err(e) && e.grpc_code == 8 && e.message == "count quota exhausted"
+        }
+    }
+}
+
+test "backward scans find the final variable-length byte keys before exact and missing anchors" {
+    provide { Etcd.Memory } {
+        let puts: Vec<etcd.pb.TxnOp> = []
+        for key in ["p/", "p/a", "p/ab", "p/ab\x00", "p/ab\x00x", "p/abz", "p/b", "p/é", "p/é/long"] {
+            puts.push(.Put { key: std.bytes.of_str(key), value: [] })
+        }
+        let _ = EtcdWrite.txn([], puts.view_of())?
+        let rows = EtcdRead.get_page("p/", .First, std.i64.MAX)?.range
+        let exact = Peer { rows: rows.clone(), cut: .Steady }
+        let page = exact.read("p/", .Before("b"), 2)?
+        assert page.range.count == 6 && page.range.more && page.opposite && page.range.kvs.len() == 2
+        assert std.bytes.eq(page.range.kvs[0].key.view_of(), b"p/ab\x00x")
+        assert std.bytes.eq(page.range.kvs[1].key.view_of(), b"p/abz")
+        let missing = Peer { rows: move rows, cut: .Steady }
+        let tail = missing.read("p/", .Before("é!"), 1)?
+        assert tail.range.count == 8 && tail.range.more && tail.opposite && tail.range.kvs.len() == 1
+        assert std.bytes.eq(tail.range.kvs[0].key.view_of(), b"p/\xc3\xa9")
+    }
+}
+
+test "empty prefixes and anchors preserve exclusive bounds and the opposite-side count" {
+    provide { Etcd.Memory } {
+        let puts: Vec<etcd.pb.TxnOp> = [
+            .Put { key: b"\x00", value: [] },
+            .Put { key: b"p/", value: [] },
+            .Put { key: b"p/a", value: [] },
+        ]
+        let _ = EtcdWrite.txn([], puts.view_of())?
+        let rows = EtcdRead.get_page("", .First, std.i64.MAX)?.range
+        for (prefix, cursor) in [("", PageCursor.Before("")), ("", .Before("\x00")), ("p/", .Before("")), ("absent/", .Before(""))] {
+            let peer = Peer { rows: rows.clone(), cut: .Steady }
+            let empty = peer.read(prefix, cursor, 1)?
+            assert empty.range.header.revision == rows.header.revision
+            assert empty.range.count == 0 && !empty.range.more && empty.range.kvs.is_empty()
+            assert empty.opposite == (prefix != "absent/")
+        }
+        let steady = Peer { rows: move rows, cut: .Steady }
+        let first = steady.read("", .After(""), 1)?
+        assert first.range.count == 3 && first.range.more && !first.opposite && first.range.kvs.len() == 1
+        assert std.bytes.eq(first.range.kvs[0].key.view_of(), b"\x00")
+        let after = steady.read("p/", .After(""), 1)?
+        assert after.range.count == 1 && !after.range.more && after.opposite && after.range.kvs.len() == 1
+        assert std.bytes.eq(after.range.kvs[0].key.view_of(), b"p/a")
+        let last = steady.read("", .Before("z"), 1)?
+        assert last.range.count == 3 && last.range.more && !last.opposite && last.range.kvs.len() == 1
+        assert std.bytes.eq(last.range.kvs[0].key.view_of(), b"p/a")
+    }
+}

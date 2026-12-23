@@ -1,0 +1,149 @@
+/// Real Linux client, NSS worker and OpenSSL peer on ephemeral loopback ports.
+/// The private test package uses independently generated credentials.
+namespace etcd.tls_interop
+
+pub extern service Observers {
+    fn stalled() -> i32 = "etcd_tls_test_stalled_lookups";
+    fn shutdowns() -> i32 = "etcd_tls_test_shutdown_calls";
+}
+
+@derive(Copy)
+priv enum Finish { Close, Abort, Read }
+
+priv fn port(mut peer: std.sys.IoChild) -> u16 fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    while line.len() < 6 {
+        if peer.read_stdout_within(mut line, 3_000_000_000)? == 0 { break }
+        if line.byte(line.len() - 1) == '\n' {
+            let raw = try { std.num.parse_u64(line.to_str_ascii()?.trim())? }
+                catch { _ => fail std.sys.io_of(std.os.EINVAL, "invalid peer port") }
+            if raw > 0 && raw <= std.u16.MAX.to_u64() { return raw.to_u16() }
+            break
+        }
+    }
+    fail std.sys.io_of(std.os.EIO, "TLS fixture did not publish a port")
+}
+
+priv fn exchange(host: str, port: u16, ca: str, deadline_ms: i64, finish: Finish) -> i64
+    needs { etcd.tls.TlsSys, std.test.Asserts } {
+    let conn = try {
+        etcd.tls.connect_mtls(host, port, ca, "client.crt", "client.key", deadline_ms)?
+    } catch { err => return err.code }
+    match finish {
+        .Close => etcd.tls.TlsConn.close(move conn),
+        .Abort => etcd.tls.TlsConn.abort(move conn),
+        .Read => {
+            let buf = [0u8; 1]
+            let result = conn.read(mut buf, 1000)
+            // A lost or timed-out stream cannot accept subsequent frames.
+            assert conn.write("x", 1000) == -3
+            etcd.tls.TlsConn.close(move conn)
+            return result
+        },
+    }
+    0
+}
+
+bundle Peer = { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, Observers, etcd.tls.TlsSys }
+
+priv fn check_peer(host: str, san: str, mode: str, finish: Finish, want_code: i64, want_peer: str)
+    needs { Peer, std.test.Asserts } fails { std.sys.IoError } {
+    let .Some(script) = std.sys.Env.var("ETCD_TLS_PEER") else {
+        fail std.sys.io_of(std.os.ENOENT, "run with c/tls_peer.py")
+    }
+    let temp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let cmd = std.sys.command("python3")
+    cmd.args = ["-I", "-B", script, mode.clone(), temp.path(), host.clone(), san.clone()]
+    cmd.timeout_ns = 5_000_000_000
+    let peer = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let p = try { port(mut peer)? } catch {
+        err => { std.sys.IoChild.abort(move peer); fail err },
+    }
+    let silent = mode == "silent"
+    let ca = if silent { "client.crt" } else { "${temp.path()}/server.crt" }
+    let before = Observers.shutdowns()
+    let start = std.sys.Clock.now()
+    let actual = exchange(host, p, ca, if silent { 200i64 } else { 1000i64 }, finish)
+    let elapsed = std.sys.Clock.now() - start
+    let out = std.sys.IoChild.close(move peer)?
+    assert out.stderr == ""
+    assert out.status == .Code { code: 0 }
+    std.test.assert_eq("${mode}: ${san}", actual, want_code)
+    assert out.stdout == "${want_peer}\n"
+    let graceful = if finish is .Close && want_code == 0 { 1i32 } else { 0i32 }
+    assert Observers.shutdowns() - before == graceful
+    if silent { assert elapsed < 900_000_000 }
+}
+
+test "mTLS DNS sends SNI, ignores the CN and only permits whole-label wildcards" {
+    provide { std.sys.Host, etcd.tls.TlsSys, Observers } {
+        for san in ["-", "DNS:other.etcd.test", "DNS:a*i.etcd.test"] {
+            check_peer("api.etcd.test", san, "tls", .Close, -16, "api.etcd.test|rejected")?
+        }
+        for san in ["DNS:*.etcd.test", "DNS:api.etcd.test"] {
+            check_peer("api.etcd.test", san, "tls", .Close, 0, "api.etcd.test|clean")?
+        }
+    }
+}
+
+test "mTLS numeric hosts omit SNI and require an IP SAN, not a numeric DNS name" {
+    provide { std.sys.Host, etcd.tls.TlsSys, Observers } {
+        check_peer("127.0.0.1", "DNS:127.0.0.1", "tls", .Close, -16, "-|rejected")?
+        check_peer("127.0.0.1", "IP:127.0.0.1", "tls", .Close, 0, "-|clean")?
+    }
+}
+
+test "mTLS refuses a verified peer without h2" {
+    provide { std.sys.Host, etcd.tls.TlsSys, Observers } {
+        check_peer("127.0.0.1", "IP:127.0.0.1", "no-alpn", .Close, -15, "-|eof")?
+    }
+}
+
+test "mTLS connection deadline expires before the stalled NSS worker returns" {
+    provide { etcd.tls.TlsSys, Observers, std.sys.Clock.Live } {
+        let before = Observers.stalled()
+        let start = std.sys.Clock.now()
+        let code = exchange("stalled.etcd.test", 1, "client.crt", 200, .Abort)
+        assert code == -2
+        assert Observers.stalled() - before == 1
+        assert std.sys.Clock.now() - start < 900_000_000
+    }
+}
+
+test "mTLS closes a connected but silent peer at the handshake deadline" {
+    provide { std.sys.Host, etcd.tls.TlsSys, Observers } {
+        check_peer("127.0.0.1", "-", "silent", .Abort, -12, "-|silent")?
+    }
+}
+
+test "mTLS key loading never prompts or consumes a queued host protocol frame" {
+    provide { std.sys.SystemProcess } {
+        let cmd = std.sys.command("./tls-input")
+        cmd.timeout_ns = 5_000_000_000
+        let options = std.sys.SpawnOptions.piped()
+        options.detached = true
+        options.own_group = false
+        let child = std.sys.spawn_io(cmd, options)?
+        let frame = "secret\nprotocol-frame\n"
+        try { child.write_all(frame)? } catch { err => { std.sys.IoChild.abort(move child); fail err } }
+        let out = std.sys.IoChild.close(move child)?
+        assert out.status == .Code { code: 0 }
+        assert out.stderr == ""
+        assert out.stdout == "-6\n${frame}"
+    }
+}
+
+test "mTLS abort and fatal read skip SSL shutdown, unlike a healthy close" {
+    provide { std.sys.Host, etcd.tls.TlsSys, Observers } {
+        check_peer("127.0.0.1", "IP:127.0.0.1", "tls", .Close, 0, "-|clean")?
+        check_peer("127.0.0.1", "IP:127.0.0.1", "tls", .Abort, 0, "-|eof")?
+        check_peer("127.0.0.1", "IP:127.0.0.1", "abrupt", .Read, -3, "-|abrupt")?
+    }
+}
+
+test "mTLS read timeout poisons the connection before a later write or close" {
+    provide { std.sys.Host, etcd.tls.TlsSys, Observers } {
+        check_peer("127.0.0.1", "IP:127.0.0.1", "tls", .Read, -2, "-|eof")?
+    }
+}

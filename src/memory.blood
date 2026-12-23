@@ -1,0 +1,339 @@
+namespace etcd
+
+/// One linearizable engine for deterministic tests and isolated planning.
+pub struct MemEntry {
+    pub value: Vec<u8>,
+    pub create_revision: i64,
+    pub mod_revision: i64,
+    pub version: i64,
+}
+
+pub struct MemKv {
+    pub revision: i64 = 1,
+    pub entries: Map<str, MemEntry> = Map.new(),
+    priv cluster: ClusterId,
+    priv scope: Option<ReadBatch> = .None,
+}
+
+fn MemKv.header(m: MemKv) -> etcd.pb.ResponseHeader {
+    etcd.pb.ResponseHeader { revision: m.revision, cluster_id: m.cluster }
+}
+
+// A missing key is evidence of absence only inside a fully captured range.
+// This applies to reads, mutations and comparisons (especially Version == 0).
+fn MemKv.covers(m: MemKv, key: [u8], prefix: bool) -> bool {
+    let .Some(scope) = m.scope else { return true }
+    for range in scope.ops() {
+        match range {
+            .Range { key: exact } => {
+                if !prefix && std.bytes.eq(exact.view_of(), key) { return true }
+            },
+            .RangePrefix { prefix: base, .. } => {
+                if key.len() >= base.len() && std.bytes.eq(key[0..base.len()], base.view_of()) { return true }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn outside_image() -> EtcdError { etcd_err(false, 9, "key outside the captured etcd snapshot") }
+
+/// No live connection or writer crosses this boundary. The image owns all
+/// read bytes, including the identity and versions used for subsequent CAS.
+pub struct Image { priv data: MemKv }
+
+pub fn Image.revision(image: Image) -> i64 { image.data.revision }
+
+pub fn Image.cluster(image: Image) -> ClusterId { image.data.cluster }
+
+fn image_from(move reads: ReadBatch, move reply: etcd.pb.TxnResponse) -> Image fails { EtcdError } {
+    let .Some(cluster) = ClusterId.check(reply.header.cluster_id) else {
+        fail etcd_err(false, 13, "missing etcd snapshot cluster")
+    }
+    let revision = reply.header.revision
+    if !reply.succeeded || revision <= 0 || reply.range_results.len() != reads.len() {
+        fail etcd_err(false, 13, "invalid etcd snapshot response")
+    }
+    let data = MemKv { revision, cluster }
+    for i in 0..reads.len() {
+        let range = reply.range_results[i]
+        if range.more || range.header.cluster_id != cluster || range.header.revision != revision {
+            fail etcd_err(false, 13, "incomplete or inconsistent etcd snapshot")
+        }
+        check_read_range(reads.ops()[i], range)?
+    }
+    for range in move reply.range_results {
+        for kv in move range.kvs {
+            let key = key_text(kv.key.view_of())?
+            if kv.lease != 0 || kv.version - 1 > kv.mod_revision - kv.create_revision || data.entries.contains(key) {
+                fail etcd_err(false, 13, "leased, inconsistent or duplicate snapshot key")
+            }
+            data.entries.insert(move key, MemEntry {
+                value: move kv.value, create_revision: kv.create_revision, mod_revision: kv.mod_revision, version: kv.version,
+            })
+        }
+    }
+    data.scope = .Some(move reads)
+    Image { data: move data }
+}
+
+/// None is a failed comparison, never a partial read or a missing authority.
+pub fn capture(checks: [etcd.pb.Compare], move reads: ReadBatch) -> Option<Image>
+    needs { EtcdRead } fails { EtcdError } {
+    let reply = EtcdRead.snapshot(checks, reads)?
+    if !reply.succeeded { return .None }
+    .Some(image_from(move reads, move reply)?)
+}
+
+pub service Rehearsal {
+    fn load(move image: Image);
+    fn revision() -> i64;
+}
+
+pub fn MemKv.new() -> MemKv {
+    MemKv { cluster: 1 }
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+fn kv_of(key: str, entry: MemEntry) -> etcd.pb.KeyValue {
+    etcd.pb.KeyValue {
+        key: etcd.pb.str_bytes(key),
+        create_revision: entry.create_revision,
+        mod_revision: entry.mod_revision,
+        version: entry.version,
+        value: entry.value.clone(),
+        lease: 0,
+    }
+}
+
+pub fn MemKv.get(m: MemKv, key: str) -> etcd.pb.RangeResponse {
+    let kvs: Vec<etcd.pb.KeyValue> = []
+    match m.entries.get_view(key) {
+        .Some(entry) => kvs.push(kv_of(key, entry)),
+        .None => (),
+    }
+    let cnt = kvs.len().to_i64()
+    etcd.pb.RangeResponse {
+        header: m.header(),
+        kvs: move kvs,
+        more: false,
+        count: cnt,
+    }
+}
+
+pub fn MemKv.get_page(m: MemKv, prefix: str, cursor: PageCursor, limit: i64) -> Result<KeyPage, EtcdError> {
+    if !m.covers(prefix, true) { return .Err(outside_image()) }
+    if limit <= 0 { return .Err(etcd_err(false, 3, "invalid etcd range limit")) }
+    .Ok(m.page(prefix, cursor, limit))
+}
+
+fn MemKv.page(m: MemKv, prefix: str, cursor: PageCursor, limit: i64) -> KeyPage {
+    let keys = m.entries.keys()
+    keys.sort()
+    let start: u64 = 0
+    let count: u64 = 0
+    let opposite = false
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !key.starts_with(prefix) {
+            if count != 0 { break }
+            continue
+        }
+        let key_bytes: [u8] = key
+        let tail = key_bytes[prefix.len()..key_bytes.len()]
+        match cursor {
+            .First => (),
+            .Before(suffix) => {
+                if !byte_less(tail, suffix) {
+                    opposite = true
+                    break
+                }
+            },
+            .After(suffix) => {
+                if !byte_less(suffix, tail) {
+                    opposite = true
+                    continue
+                }
+            },
+        }
+        if count == 0 { start = i }
+        count += 1
+    }
+    let take = std.num.min<u64>(count, limit.to_u64())
+    // A backward page takes the tail of the range without changing key order.
+    if cursor is .Before(_) { start += count - take }
+    let kvs = Vec.with_capacity<etcd.pb.KeyValue>(take)
+    for i in start..(start + take) {
+        let key = keys[i]
+        match m.entries.get_view(key) {
+            .Some(entry) => kvs.push(kv_of(key, entry)),
+            .None => (),
+        }
+    }
+    KeyPage {
+        range: etcd.pb.RangeResponse {
+            header: m.header(),
+            kvs: move kvs,
+            more: count > take,
+            count: count.to_i64(),
+        },
+        opposite: opposite,
+    }
+}
+
+fn key_text(key: [u8]) -> str fails { EtcdError } {
+    try {
+        etcd.pb.bytes_to_str(key)?
+    } catch {
+        err => fail etcd_err(false, 3, err.message),
+    }
+}
+
+fn MemKv.run_txn(mut m: MemKv, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode) -> etcd.pb.TxnResponse fails { EtcdError } {
+    let mode = validate_txn(checks, ops, allowed)?
+    let keys: Vec<str> = []
+    let changes = false
+    // Preflight the chosen plan before touching the revision or any entry.
+    for i in 0..ops.len() {
+        let key = match ops[i] {
+            .Put { key, .. } | .Delete { key } | .Range { key } => key_text(key.view_of())?,
+            .RangePrefix { prefix, .. } => key_text(prefix.view_of())?,
+        }
+        if !m.covers(key, ops[i] is .RangePrefix { .. }) { fail outside_image() }
+        if mode is .Mutating {
+            for j in 0..keys.len() {
+                if keys[j] == key { fail etcd_err(false, 3, "duplicate etcd mutation key") }
+            }
+            if ops[i] is .Put { .. } || m.entries.contains(key) { changes = true }
+        }
+        keys.push(move key)
+    }
+    let matched = true
+    for i in 0..checks.len() {
+        let cmp = checks[i]
+        if !m.covers(cmp.key.view_of(), false) { fail outside_image() }
+        let key_str = key_text(cmp.key.view_of())?
+        let existing = m.entries.get_view(key_str)
+        let ok = match cmp.target {
+            .Version(want) => match existing {
+                .Some(e) => e.version == want,
+                .None => want == 0,
+            },
+            .ModRevision(want) => match existing {
+                .Some(e) => e.mod_revision == want,
+                .None => want == 0,
+            },
+            .Value(want) => match existing {
+                .Some(e) => bytes_eq(e.value.view_of(), want.view_of()),
+                .None => false,
+            },
+        }
+        if !ok { matched = false }
+    }
+    if !matched {
+        return etcd.pb.TxnResponse {
+            header: m.header(),
+            succeeded: false,
+        }
+    }
+    if changes {
+        if m.revision == std.i64.MAX { fail etcd_err(false, 8, "etcd revision exhausted") }
+        m.revision += 1
+    }
+    let rev = m.revision
+    let ranges: Vec<etcd.pb.RangeResponse> = []
+    for i in 0..ops.len() {
+        let key_str = keys[i]
+        match ops[i] {
+            .Put { value, .. } => {
+                let next_entry = match m.entries.get_view(key_str) {
+                    .Some(prev) => MemEntry {
+                        value: value.clone(),
+                        create_revision: prev.create_revision,
+                        mod_revision: rev,
+                        version: prev.version + 1,
+                    },
+                    .None => MemEntry {
+                        value: value.clone(),
+                        create_revision: rev,
+                        mod_revision: rev,
+                        version: 1,
+                    },
+                }
+                m.entries.insert(key_str.clone(), move next_entry)
+            },
+            .Delete { .. } => {
+                let _ = m.entries.remove(key_str)
+            },
+            .Range { .. } => ranges.push(m.get(key_str)),
+            .RangePrefix { limit, .. } => {
+                let page = m.page(key_str, .First, limit)
+                ranges.push(move page.range)
+            },
+        }
+    }
+    etcd.pb.TxnResponse {
+        header: m.header(),
+        succeeded: true,
+        range_results: move ranges,
+    }
+}
+
+// Fault-injection layers own a MemKv directly so they can interleave client
+// actions. The production boundary exposes only EtcdRead and EtcdWrite.
+pub fn MemKv.txn(mut m: MemKv, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp]) -> etcd.pb.TxnResponse fails { EtcdError } {
+    m.run_txn(checks, ops, .Mutating)?
+}
+
+fn memory_txn(kv: Shared<Mutex<MemKv>>, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode)
+    -> etcd.pb.TxnResponse fails { EtcdError } {
+    let res = Shared.with_mutex<MemKv, Result<etcd.pb.TxnResponse, EtcdError>>(kv) { mut st =>
+        try { .Ok(st.run_txn(checks, ops, allowed)?) } catch { err => .Err(err) }
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+pub layer Etcd.Memory: EtcdRead, EtcdWrite, Rehearsal {
+    let kv: Shared<Mutex<MemKv>> = Shared.new_mutex<MemKv>(MemKv.new())
+
+    fn load(move image: Image) {
+        Shared.with_mutex<MemKv, ()>(kv) { mut st => st = move image.data }
+    }
+
+    fn revision() -> i64 {
+        Shared.with_mutex<MemKv, i64>(kv) { mut st => st.revision }
+    }
+
+    fn get(key: str) -> etcd.pb.RangeResponse fails { EtcdError } {
+        let read = Shared.with_mutex<MemKv, Option<etcd.pb.RangeResponse>>(kv) { mut st =>
+            if st.covers(key, false) { .Some(st.get(key)) } else { .None }
+        }
+        let .Some(page) = move read else { fail outside_image() }
+        move page
+    }
+
+    fn get_page(prefix: str, cursor: PageCursor, limit: i64) -> KeyPage fails { EtcdError } {
+        let res = Shared.with_mutex<MemKv, Result<KeyPage, EtcdError>>(kv) { mut st =>
+            st.get_page(prefix, cursor, limit)
+        }
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn snapshot(checks: [etcd.pb.Compare], reads: ReadBatch) -> etcd.pb.TxnResponse fails { EtcdError } {
+        memory_txn(kv, checks, reads.ops(), .ReadOnly)?
+    }
+
+    fn txn(checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp]) -> etcd.pb.TxnResponse fails { EtcdError } {
+        memory_txn(kv, checks, ops, .Mutating)?
+    }
+}

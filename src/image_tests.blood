@@ -1,0 +1,92 @@
+namespace etcd
+
+priv fn write_fixture(key: str, value: str) -> etcd.pb.TxnOp {
+    .Put { key: etcd.pb.str_bytes(key), value: etcd.pb.str_bytes(value) }
+}
+
+test "a rehearsal preserves cluster, mod, create and version fences and never writes through to the source" {
+    provide { Etcd.Memory } {
+        let first = EtcdWrite.txn([], [write_fixture("/vm/a", "initial")])?
+        let current = EtcdWrite.txn([], [write_fixture("/vm/a", "owned")])?
+        let source = EtcdWrite.txn([], [write_fixture("/other", "unrelated")])?
+        let key = etcd.pb.str_bytes("/vm/a")
+        let stale = etcd.pb.Compare { key: key.clone(), target: .ModRevision(first.header.revision) }
+        let reads = ReadBatch.new(2)
+        reads.prefix("/vm/", 4)
+        reads.key("/missing")
+        assert capture([stale.clone()], reads.clone())? is .None
+        let .Some(image) = capture([], move reads)? else { assert false; return }
+        assert image.revision() == source.header.revision && image.cluster() == source.header.cluster_id
+        let newest = EtcdWrite.txn([], [write_fixture("/vm/a", "raced")])?
+        provide { Etcd.Memory } {
+            Rehearsal.load(move image)
+            let at = EtcdRead.get("/vm/a")?
+            assert at.header.cluster_id == source.header.cluster_id && at.header.revision == source.header.revision
+            assert at.kvs[0].create_revision == first.header.revision && at.kvs[0].mod_revision == current.header.revision
+            assert !EtcdWrite.txn([stale], [write_fixture("/vm/a", "lost")])?.succeeded
+            let ok = EtcdWrite.txn([
+                etcd.pb.Compare { key: key.clone(), target: .ModRevision(current.header.revision) },
+                etcd.pb.Compare { key: key.clone(), target: .Version(2) },
+                etcd.pb.Compare { key: key, target: .Value(etcd.pb.str_bytes("owned")) },
+                etcd.pb.Compare { key: etcd.pb.str_bytes("/missing"), target: .Version(0) },
+            ], [write_fixture("/vm/a", "planned"), write_fixture("/missing", "present")])?
+            assert ok.succeeded && ok.header.revision == source.header.revision + 1
+            let planned = EtcdRead.get_page("/vm/", .First, 4)?.range
+            assert planned.kvs[0].version == 3 && planned.kvs[0].mod_revision == ok.header.revision
+            assert std.bytes.eq(planned.kvs[0].value.view_of(), b"planned")
+        }
+        let actual = EtcdRead.get("/vm/a")?
+        assert actual.header.revision == newest.header.revision && std.bytes.eq(actual.kvs[0].value.view_of(), b"raced")
+        assert EtcdRead.get("/missing")?.kvs.is_empty()
+    }
+}
+
+test "omitted authority never becomes missing even for CAS-zero, prefix reads or a late mutation in a batch" {
+    provide { Etcd.Memory } {
+        let _ = EtcdWrite.txn([], [write_fixture("/hidden", "occupied")])?
+        let scope = ReadBatch.new(2)
+        scope.key("/visible")
+        scope.prefix("/reservations/", 4)
+        let .Some(image) = capture([], move scope)? else { assert false; return }
+        let revision = image.revision()
+        provide { Etcd.Memory } {
+            Rehearsal.load(move image)
+            assert EtcdRead.get("/reservations/new")?.kvs.is_empty()
+            assert (try EtcdRead.get("/hidden")) is .Err(_)
+            assert (try EtcdRead.get_page("/visible", .First, 1)) is .Err(_)
+            assert (try EtcdRead.get_page("/reservations", .First, 1)) is .Err(_)
+            let outside = ReadBatch.new(1)
+            outside.key("/hidden")
+            assert (try EtcdRead.snapshot([], outside)) is .Err(_)
+            let missing = etcd.pb.Compare { key: etcd.pb.str_bytes("/hidden"), target: .Version(0) }
+            assert (try EtcdWrite.txn([missing], [write_fixture("/visible", "leaked")])) is .Err(_)
+            assert (try EtcdWrite.txn([], [write_fixture("/visible", "leaked"), write_fixture("/hidden", "changed")])) is .Err(_)
+            assert Rehearsal.revision() == revision && EtcdRead.get("/visible")?.kvs.is_empty()
+        }
+    }
+}
+
+test "truncation, cross-cluster rows, leases and corrupt versions are not snapshots" {
+    provide { Etcd.Memory } {
+        let _ = EtcdWrite.txn([], [write_fixture("/vm/a", "a"), write_fixture("/vm/b", "b")])?
+        let short = ReadBatch.new(1)
+        short.prefix("/vm/", 1)
+        assert (try capture([], move short)) is .Err(_)
+        let reads = ReadBatch.new(1)
+        reads.prefix("/vm/", 2)
+        let source = EtcdRead.snapshot([], reads)?
+        for case in 0..7 {
+            let bad = source.clone()
+            match case {
+                0 => bad.header.cluster_id = 0,
+                1 => bad.range_results[0].header.cluster_id += 1,
+                2 => bad.range_results[0].header.revision += 1,
+                3 => bad.range_results[0].kvs[0].lease = 5,
+                4 => bad.range_results[0].kvs[0].version = 2,
+                5 => bad.range_results[0].kvs[1].key = etcd.pb.str_bytes("/vm/a"),
+                _ => bad.range_results[0].kvs[0].mod_revision = source.header.revision + 1,
+            }
+            assert (try image_from(reads.clone(), move bad)) is .Err(_)
+        }
+    }
+}

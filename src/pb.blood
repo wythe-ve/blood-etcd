@@ -1,0 +1,426 @@
+/// Pure Blood Protobuf v3 wire encoder/decoder for `etcdserverpb.KV` and `mvccpb.KeyValue`.
+///
+/// Supported operations:
+/// - `Range` (single key and prefix range)
+/// - `Put`
+/// - `DeleteRange`
+/// - `Txn` (with `Compare` on `VERSION`, `MOD_REVISION`, `VALUE` and `Put`/`DeleteRange` ops)
+namespace etcd.pb
+
+pub struct PbError {
+    pub message: str,
+    pub resource_exhausted: bool = false,
+}
+
+pub fn pb_err(message: str) -> PbError {
+    PbError { message: message.clone() }
+}
+
+@derive(Copy)
+pub struct ResponseHeader {
+    pub cluster_id: u64 = 0,
+    pub member_id: u64 = 0,
+    pub revision: i64 = 0,
+    pub raft_term: u64 = 0,
+}
+
+pub struct KeyValue {
+    pub key: Vec<u8> = [],
+    pub create_revision: i64 = 0,
+    pub mod_revision: i64 = 0,
+    pub version: i64 = 0,
+    pub value: Vec<u8> = [],
+    pub lease: i64 = 0,
+}
+
+pub struct RangeResponse {
+    pub header: ResponseHeader = ResponseHeader {},
+    pub kvs: Vec<KeyValue> = [],
+    pub more: bool = false,
+    pub count: i64 = 0,
+}
+
+pub struct TxnResponse {
+    pub header: ResponseHeader = ResponseHeader {},
+    pub succeeded: bool = false,
+    /// Range replies in request order, excluding non-range operations.
+    pub range_results: Vec<RangeResponse> = [],
+}
+
+pub enum CompareTarget {
+    Version { value: i64 }
+    ModRevision { value: i64 }
+    Value { value: Vec<u8> }
+}
+
+pub struct Compare {
+    pub key: Vec<u8>,
+    pub target: CompareTarget,
+}
+
+pub enum TxnOp {
+    Put { key: Vec<u8>, value: Vec<u8> }
+    Delete { key: Vec<u8> }
+    Range { key: Vec<u8> }
+    RangePrefix { prefix: Vec<u8>, limit: i64 }
+}
+
+/// Computes etcd's `range_end` for a prefix scan of `key`.
+pub fn prefix_end(key: [u8]) -> Vec<u8> {
+    loop (i: u64 = key.len()) {
+        if i == 0 { return [0u8] }
+        let pos = i - 1
+        if key[pos] < 255u8 {
+            let out = key[0..i].to_vec()
+            out[pos] += 1u8
+            return out
+        }
+        continue(pos)
+    }
+}
+
+pub fn str_bytes(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+pub fn bytes_to_str(b: [u8]) -> str fails { PbError } {
+    try {
+        std.bytes.to_str(b)?
+    } catch {
+        std.Malformed { .. } => fail pb_err("invalid utf-8 in etcd value"),
+    }
+}
+
+// --- Request encoders (backed by pkg/proto) ---
+
+@derive(Copy)
+pub enum RangeMode {
+    Values,
+    CountOnly,
+}
+
+pub fn encode_range_request(key: [u8], range_end: [u8]) -> Vec<u8> {
+    encode_range_page(key, range_end, 0, 0, .Values)
+}
+
+pub fn encode_range_page(key: [u8], range_end: [u8], limit: i64, revision: i64, mode: RangeMode) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bytes(1u32, key)
+    w.bytes(2u32, range_end)
+    w.int64(3u32, limit)
+    w.int64(4u32, revision)
+    // Leave sort_order at NONE: explicit sorts read all values before limiting.
+    if mode is .CountOnly { w.bool(9u32, true) }
+    w.finish()
+}
+
+pub fn encode_put_request(key: [u8], value: [u8]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bytes(1u32, key)
+    w.bytes(2u32, value)
+    w.finish()
+}
+
+pub fn encode_delete_request(key: [u8], range_end: [u8]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bytes(1u32, key)
+    w.bytes(2u32, range_end)
+    w.finish()
+}
+
+fn encode_compare(cmp: Compare) -> Vec<u8> {
+    let w = proto.Writer.new()
+    // result = EQUAL (0) is proto3 default, omitted
+    match cmp.target {
+        .Version(v) => {
+            // target = VERSION (0) is proto3 default
+            w.bytes(3u32, cmp.key.view_of())
+            w.present_int64(4u32, v)
+        },
+        .ModRevision(rev) => {
+            w.uint32(2u32, 2u32) // MOD = 2
+            w.bytes(3u32, cmp.key.view_of())
+            w.present_int64(6u32, rev)
+        },
+        .Value(val) => {
+            w.uint32(2u32, 3u32) // VALUE = 3
+            w.bytes(3u32, cmp.key.view_of())
+            w.present_bytes(7u32, val.view_of())
+        },
+    }
+    w.finish()
+}
+
+fn encode_txn_op(op: TxnOp) -> Vec<u8> {
+    let w = proto.Writer.new()
+    match op {
+        .Put { key, value } => {
+            let sub = encode_put_request(key.view_of(), value.view_of())
+            w.message(2u32, sub.view_of())
+        },
+        .Delete { key } => {
+            let sub = encode_delete_request(key.view_of(), b"")
+            w.message(3u32, sub.view_of())
+        },
+        .Range { key } => {
+            let sub = encode_range_request(key.view_of(), b"")
+            w.message(1u32, sub.view_of())
+        },
+        .RangePrefix { prefix, limit } => {
+            let kb = prefix.view_of()
+            let end = prefix_end(kb)
+            let start: [u8] = if kb.len() == 0 { [0u8] } else { kb }
+            let sub = encode_range_page(start, end.view_of(), limit, 0, .Values)
+            w.message(1u32, sub.view_of())
+        },
+    }
+    w.finish()
+}
+
+pub fn encode_txn_request(checks: [Compare], ops: [TxnOp]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for i in 0..checks.len() {
+        let sub = encode_compare(checks[i])
+        w.message(1u32, sub.view_of())
+    }
+    for i in 0..ops.len() {
+        let sub = encode_txn_op(ops[i])
+        w.message(2u32, sub.view_of())
+    }
+    w.finish()
+}
+
+// --- Response decoders (backed by pkg/proto) ---
+
+fn from_proto_err(e: proto.Error) -> PbError {
+    let limited = match e.fault {
+        .MessageTooLarge { .. } | .DepthLimit { .. } | .FieldLimit { .. } => true,
+        _ => false,
+    }
+    PbError { message: std.text.show(e), resource_exhausted: limited }
+}
+
+fn decode_response_header_reader(mut r: proto.Reader, src: [u8]) -> ResponseHeader fails { proto.Error } {
+    let h = ResponseHeader {}
+    while r.next(src)? is .Some(f) {
+        match f.number() {
+            1u32 => h.cluster_id = r.uint64(src, f)?,
+            2u32 => h.member_id = r.uint64(src, f)?,
+            3u32 => h.revision = r.int64(src, f)?,
+            4u32 => h.raft_term = r.uint64(src, f)?,
+            _ => (),
+        }
+    }
+    h
+}
+
+fn decode_key_value_reader(mut r: proto.Reader, src: [u8]) -> KeyValue fails { proto.Error } {
+    let kv = KeyValue {}
+    while r.next(src)? is .Some(f) {
+        match f.number() {
+            1u32 => kv.key = r.bytes(src, f)?,
+            2u32 => kv.create_revision = r.int64(src, f)?,
+            3u32 => kv.mod_revision = r.int64(src, f)?,
+            4u32 => kv.version = r.int64(src, f)?,
+            5u32 => kv.value = r.bytes(src, f)?,
+            6u32 => kv.lease = r.int64(src, f)?,
+            _ => (),
+        }
+    }
+    kv
+}
+
+pub fn decode_response_header(src: [u8]) -> ResponseHeader fails { PbError } {
+    try {
+        let r = proto.Reader.new(src, proto.Options.standard())?
+        decode_response_header_reader(mut r, src)?
+    } catch {
+        e => fail from_proto_err(e),
+    }
+}
+
+pub fn decode_key_value(src: [u8]) -> KeyValue fails { PbError } {
+    try {
+        let r = proto.Reader.new(src, proto.Options.standard())?
+        decode_key_value_reader(mut r, src)?
+    } catch {
+        e => fail from_proto_err(e),
+    }
+}
+
+fn decode_range_reader(mut r: proto.Reader, src: [u8]) -> RangeResponse fails { proto.Error } {
+    let out = RangeResponse {}
+    while r.next(src)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let sub = r.child(src, f)?
+                out.header = decode_response_header_reader(mut sub, src)?
+            },
+            2u32 => {
+                let sub = r.child(src, f)?
+                out.kvs.push(decode_key_value_reader(mut sub, src)?)
+            },
+            3u32 => out.more = r.bool(src, f)?,
+            4u32 => out.count = r.int64(src, f)?,
+            _ => (),
+        }
+    }
+    out
+}
+
+pub fn decode_range_response(src: [u8]) -> RangeResponse fails { PbError } {
+    let out = try {
+        let r = proto.Reader.new(src, proto.Options.standard())?
+        decode_range_reader(mut r, src)?
+    } catch {
+        e => fail from_proto_err(e),
+    }
+    if out.header.revision <= 0 { fail pb_err("etcd range reply missing a positive revision") }
+    out
+}
+
+pub fn decode_status_header(src: [u8]) -> ResponseHeader fails { PbError } {
+    try {
+        let header = ResponseHeader {}
+        let r = proto.Reader.new(src, proto.Options.standard())?
+        while r.next(src)? is .Some(f) {
+            if f.number() == 1u32 {
+                let sub = r.child(src, f)?
+                header = decode_response_header_reader(mut sub, src)?
+            }
+        }
+        header
+    } catch {
+        e => fail from_proto_err(e),
+    }
+}
+
+fn read_response_op(mut r: proto.Reader, src: [u8], mut ranges: Vec<RangeResponse>) -> u32 fails { proto.Error } {
+    let kind: u32 = 0
+    while r.next(src)? is .Some(f) {
+        let n = f.number()
+        if n >= 1u32 && n <= 4u32 {
+            // This client does not send nested transactions and can only accept
+            // a single, recognized response member.
+            if kind != 0 || n == 4u32 { return 0u32 }
+            kind = n
+            let sub = r.child(src, f)?
+            if n == 1u32 {
+                ranges.push(decode_range_reader(mut sub, src)?)
+            } else {
+                // Even when no body fields are needed, reject malformed wire data.
+                while sub.next(src)? is .Some(_) {}
+            }
+        }
+    }
+    kind
+}
+
+fn txn_op_kind(op: TxnOp) -> u32 {
+    match op {
+        .Range { .. } | .RangePrefix { .. } => 1u32,
+        .Put { .. } => 2u32,
+        .Delete { .. } => 3u32,
+    }
+}
+
+pub fn decode_txn_response(src: [u8], ops: [TxnOp]) -> TxnResponse fails { PbError } {
+    let out = TxnResponse {}
+    let n: u64 = 0
+    let invalid_op = false
+    try {
+        let r = proto.Reader.new(src, proto.Options.standard())?
+        while r.next(src)? is .Some(f) {
+            match f.number() {
+                1u32 => {
+                    let sub = r.child(src, f)?
+                    out.header = decode_response_header_reader(mut sub, src)?
+                },
+                2u32 => out.succeeded = r.bool(src, f)?,
+                3u32 => {
+                    let sub = r.child(src, f)?
+                    let kind = read_response_op(mut sub, src, mut out.range_results)?
+                    if kind == 0 || n >= ops.len() || kind != txn_op_kind(ops[n]) { invalid_op = true }
+                    n += 1
+                },
+                _ => (),
+            }
+        }
+    } catch {
+        e => fail from_proto_err(e),
+    }
+    if out.header.revision <= 0 {
+        fail pb_err("etcd transaction reply missing a positive revision")
+    }
+    if invalid_op { fail pb_err("invalid etcd transaction response operation") }
+    if n != (if out.succeeded { ops.len() } else { 0u64 }) {
+        fail pb_err("etcd transaction response operation count does not match request")
+    }
+    // The transaction header describes the read snapshot. Nested Range replies
+    // may omit other ResponseHeader fields.
+    for range in mut out.range_results {
+        range.header = out.header
+    }
+    out
+}
+
+test "prefix_end computes etcd prefix bounds" {
+    let a = prefix_end(str_bytes("/demo/v1/").view_of())
+    let s = bytes_to_str(a.view_of())?
+    assert s == "/demo/v10"
+    let b = prefix_end([0x61u8, 0xffu8])
+    assert b.len() == 1
+    assert b[0] == 0x62u8
+    let c = prefix_end([0xffu8, 0xffu8])
+    assert c.len() == 1
+    assert c[0] == 0u8
+}
+
+test "etcd Compare encodes present oneof defaults" {
+    let key = str_bytes("k")
+    let checks: Vec<Compare> = [
+        Compare { key: key.clone(), target: .Version(0) },
+        Compare { key: key.clone(), target: .ModRevision(0) },
+        Compare { key: key.clone(), target: .Value([]) },
+    ]
+    // Compare.version (4), mod_revision (6), and value (7) must be present even
+    // at the default value, unlike non-oneof scalar protobuf fields.
+    let req = encode_txn_request(checks.view_of(), [])
+    assert std.bytes.eq(req.view_of(), [
+        10u8, 5u8, 26u8, 1u8, 107u8, 32u8, 0u8,
+        10u8, 7u8, 16u8, 2u8, 26u8, 1u8, 107u8, 48u8, 0u8,
+        10u8, 7u8, 16u8, 3u8, 26u8, 1u8, 107u8, 58u8, 0u8,
+    ])
+}
+
+test "etcd range request carries page size, snapshot revision and count-only probes" {
+    let req = encode_range_page(b"m", b"z", 4, 42, .Values)
+    assert std.bytes.eq(req.view_of(), [10u8, 1u8, 109u8, 18u8, 1u8, 122u8, 24u8, 4u8, 32u8, 42u8])
+    let count = encode_range_page(b"m", b"z", 0, 42, .CountOnly)
+    assert std.bytes.eq(count.view_of(), [10u8, 1u8, 109u8, 18u8, 1u8, 122u8, 32u8, 42u8, 72u8, 1u8])
+}
+
+test "etcd txn rejects missing committed revision and mismatched response oneof" {
+    let ops: Vec<TxnOp> = [.Put { key: str_bytes("k"), value: [] }]
+    let missing = try {
+        let _ = decode_txn_response([16u8, 1u8], ops.view_of())?
+        ""
+    } catch { err => err.message.clone() }
+    assert missing == "etcd transaction reply missing a positive revision"
+
+    // Header at revision 42, succeeded=true, but response_range rather than response_put.
+    let wrong = try {
+        let _ = decode_txn_response([10u8, 2u8, 24u8, 42u8, 16u8, 1u8, 26u8, 2u8, 10u8, 0u8], ops.view_of())?
+        ""
+    } catch { err => err.message.clone() }
+    assert wrong == "invalid etcd transaction response operation"
+
+    // A comparison rejection legitimately omits succeeded=false and has no op results.
+    let rejected = decode_txn_response([10u8, 2u8, 24u8, 42u8], ops.view_of())?
+    assert !rejected.succeeded
+    assert rejected.header.revision == 42
+}

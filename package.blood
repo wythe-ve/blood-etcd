@@ -1,0 +1,28 @@
+Package {
+    name: "etcd"
+    version: "0.1.0"
+    src: "src"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "proto", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "etcd_tls_connect"
+            "etcd_tls_write"
+            "etcd_tls_read"
+            "etcd_tls_close"
+            "etcd_tls_abort"
+        ]
+        linux: Link {
+            c_sources: ["c/etcd_tls.c"]
+            libs: ["ssl", "crypto", "pthread"]
+        }
+    }
+}

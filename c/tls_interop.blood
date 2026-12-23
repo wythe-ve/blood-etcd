@@ -1,0 +1,19 @@
+/// Report the real connection status and any protocol input left unread by
+/// the client. Run without a controlling terminal, on a private stdin pipe.
+namespace etcd.tls_interop
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { etcd.tls.TlsSys } {
+        let code = try {
+            let conn = etcd.tls.connect_mtls("127.0.0.1", 1, "client.crt", "client.crt", "encrypted.key", 1000)?
+            etcd.tls.TlsConn.abort(move conn)
+            0i64
+        } catch { err => err.code }
+        try {
+            std.sys.Stdio.write_out("${code}\n")?
+            let input = std.sys.Stdio.read_all_bytes(256)?
+            std.sys.Stdio.write_out(input.view_of())?
+            0u8
+        } catch { std.sys.IoError { .. } => 1u8 }
+    }
+}

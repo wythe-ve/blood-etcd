@@ -1,0 +1,233 @@
+namespace etcd
+
+struct PageBounds {
+    start: Vec<u8>,
+    end: Vec<u8>,
+}
+
+fn cursor_key(prefix: [u8], suffix: [u8], exclusive_start: bool) -> Vec<u8> {
+    let extra = if exclusive_start { 1u64 } else { 0u64 }
+    let key = Vec.with_capacity<u8>(prefix.len() + suffix.len() + extra)
+    key.push_bytes(prefix)
+    key.push_bytes(suffix)
+    if exclusive_start { key.push(0u8) }
+    key
+}
+
+fn page_bounds(prefix: str, cursor: PageCursor) -> PageBounds {
+    let bytes: [u8] = prefix
+    match cursor {
+        .First => PageBounds { start: range_start(bytes), end: etcd.pb.prefix_end(bytes) },
+        .After(suffix) => PageBounds { start: cursor_key(bytes, suffix, true), end: etcd.pb.prefix_end(bytes) },
+        .Before(suffix) => PageBounds { start: range_start(bytes), end: cursor_key(bytes, suffix, false) },
+    }
+}
+
+fn PageBounds.advance(mut bounds: PageBounds, key: [u8]) {
+    bounds.start.clear()
+    bounds.start.reserve(key.len() + 1u64)
+    bounds.start.push_bytes(key)
+    bounds.start.push(0u8)
+}
+
+struct PageScan {
+    bounds: PageBounds,
+    limit: i64,
+    chunk_limit: i64 = RANGE_CHUNK_SIZE,
+    header: etcd.pb.ResponseHeader = etcd.pb.ResponseHeader {},
+    total: i64 = 0,
+    skipped: i64 = 0,
+    kvs: Vec<etcd.pb.KeyValue> = [],
+    restarts: u64 = 0,
+}
+
+fn PageScan.next_limit(scan: PageScan) -> i64 {
+    std.num.min<i64>(scan.chunk_limit, scan.limit - scan.kvs.len().to_i64())
+}
+
+fn PageScan.append(mut scan: PageScan, move page: etcd.pb.RangeResponse) -> bool fails { EtcdError } {
+    check_range(page, scan.bounds.start.view_of(), scan.bounds.end.view_of(), scan.next_limit(), scan.header.revision)?
+    let etcd.pb.RangeResponse { header, kvs, count, more } = move page
+    let seen = scan.kvs.len().to_i64()
+    if scan.header.revision == 0 {
+        scan.header = move header
+        scan.total = count
+    } else if count != scan.total - scan.skipped - seen {
+        fail etcd_err(false, 13, "etcd range count changed at a fixed revision")
+    }
+    let done = !more || kvs.len().to_i64() == scan.limit - seen
+    if !done {
+        scan.bounds.advance(kvs[kvs.len() - 1].key.view_of())
+    }
+    if seen == 0 {
+        scan.kvs = move kvs
+    } else {
+        for kv in move kvs { scan.kvs.push(move kv) }
+    }
+    done
+}
+
+fn PageScan.finish(move scan: PageScan) -> etcd.pb.RangeResponse {
+    let PageScan { header, total, kvs, .. } = move scan
+    let more = total > kvs.len().to_i64()
+    etcd.pb.RangeResponse { header: move header, kvs: move kvs, count: total, more }
+}
+
+fn PageScan.recover(mut scan: PageScan, prefix: str, cursor: PageCursor, phase: etcd.pb.RangeMode, err: EtcdError) fails { EtcdError } {
+    let size = scan.next_limit()
+    if phase is .Values && err.grpc_code == 8 && size > 1 {
+        // Keep the cursor and revision; only reduce the size of this chunk.
+        scan.chunk_limit = size / 2
+        return
+    }
+    if err.grpc_code == 11 && err.message == "etcdserver: mvcc: required revision has been compacted"
+        && scan.header.revision > 0 && scan.restarts < PAGE_COMPACTION_RESTARTS {
+        // Every accumulated record belongs to an obsolete snapshot.
+        scan.restarts += 1
+        scan.header = etcd.pb.ResponseHeader {}
+        scan.total = 0
+        scan.skipped = 0
+        scan.kvs.clear()
+        scan.bounds = page_bounds(prefix, cursor)
+        return
+    }
+    fail err.clone()
+}
+
+fn LiveEtcdState.range(mut s: LiveEtcdState, start: [u8], end: [u8], limit: i64, rev: i64, mode: etcd.pb.RangeMode, deadline: i64) -> etcd.pb.RangeResponse needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
+    let conn = s.checkout(deadline)?
+    let r: Result<etcd.pb.RangeResponse, EtcdError> = try {
+        .Ok(conn.range_at(start, end, limit, rev, mode, deadline)?)
+    } catch {
+        err => .Err(err),
+    }
+    s.checkin(move conn)
+    match move r {
+        .Ok(page) => page,
+        .Err(err) => fail err,
+    }
+}
+
+fn range_reply(move reply: Result<etcd.pb.RangeResponse, EtcdError>) -> etcd.pb.RangeResponse fails { EtcdError } {
+    match move reply {
+        .Ok(page) => page,
+        .Err(err) => fail err,
+    }
+}
+
+fn count_range(move reply: Result<etcd.pb.RangeResponse, EtcdError>, rev: i64)
+    -> etcd.pb.RangeResponse fails { EtcdError } {
+    let r = range_reply(move reply)?
+    if r.header.revision <= 0 || r.header.revision < rev || r.count < 0 || r.more || r.kvs.len() != 0 {
+        fail etcd_err(false, 13, "invalid etcd count-only reply")
+    }
+    r
+}
+
+fn prefix_count(prefix: [u8], end: [u8], rev: i64,
+    fetch: |[u8], [u8], i64, i64, etcd.pb.RangeMode| -> Result<etcd.pb.RangeResponse, EtcdError> from { fetch })
+    -> etcd.pb.RangeResponse fails { EtcdError } {
+    let start: [u8] = if prefix.len() == 0 { [0u8] } else { prefix }
+    count_range(fetch(start, end, 0, rev, .CountOnly), rev)?
+}
+
+// etcd sorts DESCEND in memory *before* limiting. Locate the last window by
+// key counts at one revision instead, then fetch only that window in key order.
+fn PageScan.seek_previous(mut scan: PageScan, prefix: str,
+    fetch: |[u8], [u8], i64, i64, etcd.pb.RangeMode| -> Result<etcd.pb.RangeResponse, EtcdError> from { fetch })
+    fails { EtcdError } {
+    let initial = count_range(fetch(scan.bounds.start.view_of(), scan.bounds.end.view_of(), 0, 0, .CountOnly), 0)?
+    scan.header = move initial.header
+    scan.total = initial.count
+    if scan.total <= scan.limit { return }
+    // Zero is the smallest legal Range start, but the first probe byte
+    // must still be free to vary when the requested prefix is empty.
+    if prefix.len() == 0 { scan.bounds.start.clear() }
+    let rev = scan.header.revision
+    let lower_count = scan.total
+    let upper_count: i64 = 0
+    loop {
+        // For a fixed prefix, [candidate, end) counts decrease as the next
+        // byte increases. If the rank falls between two adjacent bytes,
+        // every candidate between those bounds extends the lower byte.
+        let pos = scan.bounds.start.len()
+        scan.bounds.start.push(0u8)
+        let low: i64 = -1 // the prefix before appending the byte
+        let high: i64 = 256 // the first bound outside that prefix
+        while high - low > 1 {
+            let mid = low + (high - low) / 2
+            scan.bounds.start[pos] = mid.to_u8()
+            let key = scan.bounds.start.view_of()
+            let end = scan.bounds.end.view_of()
+            let n = if byte_less(key, end) {
+                count_range(fetch(key, end, 0, rev, .CountOnly), rev)?.count
+            } else { 0 }
+            if n < upper_count || n > lower_count {
+                fail etcd_err(false, 13, "nonmonotonic etcd count at a fixed revision")
+            }
+            if n == scan.limit {
+                scan.skipped = scan.total - n
+                return
+            }
+            if n > scan.limit {
+                low = mid
+                lower_count = n
+            } else {
+                high = mid
+                upper_count = n
+            }
+        }
+        // Appending zero skips at most the prefix key itself; it cannot
+        // move from above the requested count to below it in one step.
+        if low < 0 { fail etcd_err(false, 13, "inconsistent etcd counts for adjacent keys") }
+        scan.bounds.start[pos] = low.to_u8()
+    }
+}
+
+// Only the Range RPC varies. A live scan keeps the same session lock and
+// absolute deadline across all chunks, count probes and snapshot restarts.
+fn scan_page(prefix: str, cursor: PageCursor, limit: i64,
+    fetch: |[u8], [u8], i64, i64, etcd.pb.RangeMode| -> Result<etcd.pb.RangeResponse, EtcdError> from { fetch })
+    -> KeyPage fails { EtcdError } {
+    if limit <= 0 { fail etcd_err(false, 3, "invalid etcd page limit") }
+    let scan = PageScan { bounds: page_bounds(prefix, cursor), limit }
+    if cursor is .Before(_) && !byte_less(scan.bounds.start.view_of(), scan.bounds.end.view_of()) {
+        // No valid key is less than this anchor within the prefix. Do not
+        // send an empty range_end (single-key read) or zero (unbounded).
+        let all = prefix_count(prefix, etcd.pb.prefix_end(prefix).view_of(), 0, fetch)?
+        return KeyPage { range: etcd.pb.RangeResponse { header: move all.header }, opposite: all.count > 0 }
+    }
+    loop {
+        let phase = etcd.pb.RangeMode.CountOnly
+        let opposite = try {
+            if scan.header.revision == 0 && cursor is .Before(_) {
+                scan.seek_previous(prefix, fetch)?
+            }
+            phase = .Values
+            let page = range_reply(fetch(scan.bounds.start.view_of(), scan.bounds.end.view_of(), scan.next_limit(),
+                scan.header.revision, .Values))?
+            if !scan.append(move page)? { continue }
+            if cursor is .First {
+                false
+            } else {
+                // Missing anchors are valid. Only offer a return link when a
+                // key actually exists outside the requested half of the range.
+                phase = .CountOnly
+                let rev = scan.header.revision
+                let all = if cursor is .After(_) {
+                    prefix_count(prefix, scan.bounds.end.view_of(), rev, fetch)?
+                } else {
+                    prefix_count(prefix, etcd.pb.prefix_end(prefix).view_of(), rev, fetch)?
+                }
+                if all.count < scan.total { fail etcd_err(false, 13, "inconsistent prefix count") }
+                all.count > scan.total
+            }
+        } catch {
+            err => {
+                scan.recover(prefix, cursor, phase, err)?
+                continue
+            },
+        }
+        return KeyPage { range: PageScan.finish(move scan), opposite }
+    }
+}

@@ -1,0 +1,150 @@
+namespace etcd
+
+test "Etcd.Memory enforces version, mod_revision, and value CAS atomically" {
+    provide { Etcd.Memory } {
+        let k = etcd.pb.str_bytes("/demo/test/k")
+        let checks: Vec<etcd.pb.Compare> = [etcd.pb.Compare { key: k.clone(), target: .Version(0) }]
+        let ops: Vec<etcd.pb.TxnOp> = [.Put { key: k.clone(), value: etcd.pb.str_bytes("v1") }]
+        let r1 = EtcdWrite.txn(checks.view_of(), ops.view_of())?
+        assert r1.succeeded
+        let rev1 = r1.header.revision
+
+        // Second create with version == 0 must fail.
+        let r2 = EtcdWrite.txn(checks.view_of(), ops.view_of())?
+        assert !r2.succeeded
+
+        // Update with exact mod_revision and value succeeds.
+        let c3: Vec<etcd.pb.Compare> = [
+            etcd.pb.Compare { key: k.clone(), target: .ModRevision(rev1) },
+            etcd.pb.Compare { key: k.clone(), target: .Value(etcd.pb.str_bytes("v1")) },
+        ]
+        let o3: Vec<etcd.pb.TxnOp> = [.Put { key: k.clone(), value: etcd.pb.str_bytes("v2") }]
+        let r3 = EtcdWrite.txn(c3.view_of(), o3.view_of())?
+        assert r3.succeeded
+
+        let got = EtcdRead.get("/demo/test/k")?
+        assert got.kvs.len() == 1
+        assert etcd.pb.bytes_to_str(got.kvs[0].value.view_of())? == "v2"
+    }
+}
+
+test "Etcd.Memory rolls back a transaction with an invalid later key" {
+    provide { Etcd.Memory } {
+        let before = EtcdRead.get("/valid")?
+        let ops: Vec<etcd.pb.TxnOp> = [
+            .Put { key: etcd.pb.str_bytes("/valid"), value: etcd.pb.str_bytes("unexpected") },
+            .Delete { key: [0xffu8] },
+        ]
+        let bad_key = try {
+            let _ = EtcdWrite.txn([], ops.view_of())?
+            false
+        } catch {
+            err => err.grpc_code == 3 && !err.ambiguous,
+        }
+        assert bad_key
+        let after = EtcdRead.get("/valid")?
+        assert after.count == 0
+        assert after.header.revision == before.header.revision
+    }
+}
+
+fn assert_page(page: KeyPage, expected: [str], count: i64, opposite: bool) {
+    assert page.opposite == opposite
+    assert page.range.count == count
+    assert page.range.kvs.len() == expected.len()
+    assert page.range.more == (count > expected.len().to_i64())
+    for i in 0..expected.len() {
+        let key: [u8] = expected[i]
+        assert std.bytes.eq(page.range.kvs[i].key.view_of(), key)
+    }
+}
+
+test "Etcd.Memory pages in both directions with exclusive request cursors" {
+    provide { Etcd.Memory } {
+        let prefix = "/history/"
+        let a = "00000000-0000-0000-0000-000000000001"
+        let b = "00000000-0000-0000-0000-000000000003"
+        let c = "00000000-0000-0000-0000-000000000005"
+        let d = "00000000-0000-0000-0000-000000000007"
+        let ka = "${prefix}${a}"
+        let kb = "${prefix}${b}"
+        let kc = "${prefix}${c}"
+        let kd = "${prefix}${d}"
+        let ops: Vec<etcd.pb.TxnOp> = [
+            .Put { key: etcd.pb.str_bytes(kd), value: [] },
+            .Put { key: etcd.pb.str_bytes("/history."), value: [] },
+            .Put { key: etcd.pb.str_bytes(kb), value: [] },
+            .Put { key: etcd.pb.str_bytes(ka), value: [] },
+            .Put { key: etcd.pb.str_bytes("/history0"), value: [] },
+            .Put { key: etcd.pb.str_bytes(kc), value: [] },
+        ]
+        let _ = EtcdWrite.txn([], ops.view_of())?
+
+        let sorted: Vec<str> = [ka, kb, kc, kd]
+        assert_page(EtcdRead.get_page(prefix, .First, 2)?, sorted[0..2], 4, false)
+        assert_page(EtcdRead.get_page(prefix, .After(a.clone()), 2)?, sorted[1..3], 3, true)
+        assert_page(EtcdRead.get_page(prefix, .After(b), 2)?, sorted[2..4], 2, true)
+        assert_page(EtcdRead.get_page(prefix, .Before(d.clone()), 2)?, sorted[1..3], 3, true)
+        assert_page(EtcdRead.get_page(prefix, .Before(c), 2)?, sorted[0..2], 2, true)
+        assert_page(EtcdRead.get_page(prefix, .After(d), 2)?, [], 0, true)
+        assert_page(EtcdRead.get_page(prefix, .Before(a), 2)?, [], 0, true)
+
+        let missing = "00000000-0000-0000-0000-000000000004"
+        assert_page(EtcdRead.get_page(prefix, .After(missing.clone()), 2)?, sorted[2..4], 2, true)
+        assert_page(EtcdRead.get_page(prefix, .Before(missing), 2)?, sorted[0..2], 2, true)
+
+        // Keys outside the prefix do not supply an opposite page.
+        let low = "00000000-0000-0000-0000-000000000000"
+        let high = "00000000-0000-0000-0000-000000000008"
+        assert_page(EtcdRead.get_page(prefix, .After(low.clone()), 2)?, sorted[0..2], 4, false)
+        assert_page(EtcdRead.get_page(prefix, .Before(low), 2)?, [], 0, true)
+        assert_page(EtcdRead.get_page(prefix, .After(high.clone()), 2)?, [], 0, true)
+        assert_page(EtcdRead.get_page(prefix, .Before(high), 2)?, sorted[2..4], 4, false)
+        assert_page(EtcdRead.get_page("/history/empty/", .After("00000000-0000-0000-0000-000000000004"), 2)?, [], 0, false)
+        assert_page(EtcdRead.get_page("/history/empty/", .Before("00000000-0000-0000-0000-000000000004"), 2)?, [], 0, false)
+    }
+}
+
+test "Etcd.Memory snapshots share one revision and return no reads on a stale comparison" {
+    provide { Etcd.Memory } {
+        let ops: Vec<etcd.pb.TxnOp> = [
+            .Put { key: etcd.pb.str_bytes("/active/z"), value: [] },
+            .Put { key: etcd.pb.str_bytes("/active/a"), value: [] },
+            .Put { key: etcd.pb.str_bytes("/other"), value: [7u8] },
+        ]
+        let before = EtcdWrite.txn([], ops.view_of())?
+        let checks: Vec<etcd.pb.Compare> = [
+            etcd.pb.Compare { key: etcd.pb.str_bytes("/other"), target: .ModRevision(before.header.revision) },
+        ]
+        let reads = ReadBatch.new(2)
+        reads.key("/other")
+        reads.prefix("/active/", 1)
+
+        let snap = EtcdRead.snapshot(checks.view_of(), reads)?
+        assert snap.succeeded
+        assert snap.header.revision == before.header.revision
+        assert snap.range_results.len() == 2
+        assert snap.range_results[0].header.revision == snap.header.revision
+        assert snap.range_results[1].header.revision == snap.header.revision
+        assert std.bytes.eq(snap.range_results[0].kvs[0].value.view_of(), [7u8])
+        assert snap.range_results[1].more
+        assert snap.range_results[1].count == 2
+        assert snap.range_results[1].kvs.len() == 1
+        assert std.bytes.eq(snap.range_results[1].kvs[0].key.view_of(), b"/active/a")
+
+        let update: Vec<etcd.pb.TxnOp> = [
+            .Put { key: etcd.pb.str_bytes("/other"), value: [8u8] },
+        ]
+        let changed = EtcdWrite.txn(checks.view_of(), update.view_of())?
+        assert changed.succeeded && changed.header.revision == before.header.revision + 1
+
+        let conflict = EtcdRead.snapshot(checks.view_of(), reads)?
+        assert !conflict.succeeded
+        assert conflict.header.revision == changed.header.revision
+        assert conflict.range_results.len() == 0
+
+        let after = EtcdRead.get("/other")?
+        assert after.header.revision == changed.header.revision
+        assert std.bytes.eq(after.kvs[0].value.view_of(), [8u8])
+    }
+}

@@ -1,0 +1,100 @@
+/// OpenSSL TLS 1.2/1.3 mutual-TLS stream with ALPN `h2` via `c/etcd_tls.c`.
+namespace etcd.tls
+
+// Each task owns a distinct linear SSL stream and context. OpenSSL error
+// queues are thread-local; the only shared resolver counter is atomic.
+pub shareable extern service TlsSys {
+    priv fn tls_connect(
+        host: std.ffi.CStr,
+        port: u16,
+        ca_path: std.ffi.CStr,
+        cert_path: std.ffi.CStr,
+        key_path: std.ffi.CStr,
+        timeout_ms: i64,
+        mut status: i64,
+    ) -> Option<std.ffi.MutPtr<u8>> = "etcd_tls_connect";
+
+    priv fn tls_write(handle: std.ffi.MutPtr<u8>, buf: [u8], timeout_ms: i64) -> i64 = "etcd_tls_write";
+    priv fn tls_read(handle: std.ffi.MutPtr<u8>, mut buf: [u8], timeout_ms: i64) -> i64 = "etcd_tls_read";
+    priv fn tls_close(handle: std.ffi.MutPtr<u8>) = "etcd_tls_close";
+    priv fn tls_abort(handle: std.ffi.MutPtr<u8>) = "etcd_tls_abort";
+}
+
+/// Owns one native TLS stream. Only this module can construct or release it.
+pub linear struct TlsConn {
+    priv handle: std.ffi.MutPtr<u8>,
+}
+
+/// Writes the entire buffer or returns a negative status. I/O errors leave the stream unusable.
+pub fn TlsConn.write(mut conn: TlsConn, buf: [u8], timeout_ms: i64) -> i64 needs { TlsSys } {
+    TlsSys.tls_write(conn.handle, buf, timeout_ms)
+}
+
+/// Reads bytes, returning zero for close_notify, -2 for timeout, or -3 for fatal I/O.
+pub fn TlsConn.read(mut conn: TlsConn, mut buf: [u8], timeout_ms: i64) -> i64 needs { TlsSys } {
+    TlsSys.tls_read(conn.handle, mut buf, timeout_ms)
+}
+
+/// Sends best-effort close_notify on a healthy stream, then releases the connection.
+pub fn TlsConn.close(move conn: TlsConn) needs { TlsSys } {
+    let TlsConn { handle } = move conn
+    TlsSys.tls_close(handle)
+}
+
+/// Releases an abandoned stream without sending close_notify.
+pub fn TlsConn.abort(move conn: TlsConn) needs { TlsSys } {
+    let TlsConn { handle } = move conn
+    TlsSys.tls_abort(handle)
+}
+
+pub struct SysError {
+    pub code: i64,
+    pub message: str,
+}
+
+pub fn sys_err(code: i64, message: str) -> SysError {
+    SysError { code: code, message: message.clone() }
+}
+
+pub fn connect_mtls(
+    host: str,
+    port: u16,
+    ca_path: str,
+    cert_path: str,
+    key_path: str,
+    timeout_ms: i64,
+) -> TlsConn needs { TlsSys } fails { SysError } {
+    provide { std.mem.Arena } {
+        let c_host = try { std.ffi.CStr.from_str(host)? } catch { std.Malformed { .. } => fail sys_err(-1, "invalid host") }
+        let c_ca = try { std.ffi.CStr.from_str(ca_path)? } catch { std.Malformed { .. } => fail sys_err(-1, "invalid ca_path") }
+        let c_cert = try { std.ffi.CStr.from_str(cert_path)? } catch { std.Malformed { .. } => fail sys_err(-1, "invalid cert_path") }
+        let c_key = try { std.ffi.CStr.from_str(key_path)? } catch { std.Malformed { .. } => fail sys_err(-1, "invalid key_path") }
+        let status = 0i64
+        // A failed connect returns NULL and a reason. A non-optional imported
+        // pointer would trap at the ABI boundary before we could read status.
+        let .Some(handle) = TlsSys.tls_connect(c_host, port, c_ca, c_cert, c_key, timeout_ms, mut status) else {
+            let message = match status {
+                -1 => "invalid TLS host name",
+                -6 => "unable to load unencrypted TLS client key",
+                -16 => "mTLS server certificate verification failed",
+                _ => "mTLS connect failed",
+            }
+            fail sys_err(status, message)
+        }
+        TlsConn { handle }
+    }
+}
+
+test "native mTLS setup preserves a null connection's rejection without touching the network" {
+    provide { TlsSys } {
+        for (host, expected) in [("*.etcd.test", -1i64), ("127.0.0.1", -4i64)] {
+            let code = try {
+                let conn = connect_mtls(host, 2379, "/dev/null", "/dev/null", "/dev/null", 200)?
+                TlsConn.abort(move conn)
+                0i64
+            } catch { err => err.code }
+            assert code == expected
+        }
+    }
+}
+

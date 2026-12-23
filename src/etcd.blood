@@ -1,0 +1,941 @@
+/// Single-endpoint etcd v3 KV client over gRPC and mutual TLS.
+namespace etcd
+
+/// A zero cluster ID cannot identify an etcd cluster.
+pub type ClusterId = u64 where self >= 1
+
+impl Eq for ClusterId {
+    fn eq(a: Self, b: Self) -> bool { let x: u64 = a; let y: u64 = b; x == y }
+}
+
+impl Show for ClusterId {
+    fn show(id: Self, mut text: str) { let value: u64 = id; std.text.push_u64(mut text, value) }
+}
+
+pub struct EtcdError {
+    pub unavailable: bool,
+    pub grpc_code: i32,
+    pub message: str,
+    /// A modifying transaction may have committed even though no valid reply arrived.
+    pub ambiguous: bool = false,
+}
+
+pub fn etcd_err(unavailable: bool, grpc_code: i32, message: str) -> EtcdError {
+    EtcdError {
+        unavailable: unavailable,
+        grpc_code: grpc_code,
+        message: message.clone(),
+    }
+}
+
+pub fn etcd_ambiguous_err(grpc_code: i32, message: str) -> EtcdError {
+    EtcdError { unavailable: is_unavailable_grpc(grpc_code), grpc_code, message: message.clone(), ambiguous: true }
+}
+
+pub fn is_unavailable_grpc(code: i32) -> bool {
+    code == 4 || code == 14
+}
+
+@derive(Copy)
+enum CommitOutcome {
+    Known,
+    Indeterminate,
+}
+
+@derive(Copy)
+enum TxnMode {
+    ReadOnly,
+    Mutating,
+}
+
+fn TxnMode.after_submission(mode: TxnMode) -> CommitOutcome {
+    if mode is .Mutating { .Indeterminate } else { .Known }
+}
+
+fn from_status(status: grpc.Status, outcome: CommitOutcome) -> EtcdError {
+    let code = status.code.to_u8().to_i32()
+    if outcome is .Indeterminate {
+        etcd_ambiguous_err(code, status.message)
+    } else {
+        etcd_err(is_unavailable_grpc(code), code, status.message)
+    }
+}
+
+pub struct Endpoint {
+    pub host: str,
+    pub port: u16,
+    pub authority: str,
+}
+
+/// Parses an `https://host:port` (or `https://[ipv6]:port`) endpoint via `std.url`.
+/// Plain `http://` is refused because this client requires mutual TLS.
+pub fn parse_https_endpoint(url: str) -> Endpoint fails { EtcdError } {
+    if !url.starts_with("https://") {
+        fail etcd_err(false, 3, "TLS required")
+    }
+    let parsed = try {
+        std.url.parse_view(url)?
+    } catch {
+        std.Malformed { .. } => fail etcd_err(false, 3, "malformed etcd endpoint"),
+    }
+    let rest = url[8..url.len()]
+    if parsed.host.len() == 0 || parsed.host == "[]" {
+        fail etcd_err(false, 3, "empty etcd endpoint")
+    }
+    if rest.contains("@") || parsed.query is .Some(_) || parsed.fragment is .Some(_)
+        || parsed.path != "/" {
+        fail etcd_err(false, 3, "etcd endpoint must contain only a host and optional port")
+    }
+    let authority = if rest.ends_with("/") { rest[0..rest.len() - 1].clone() } else { rest.clone() }
+    if authority.ends_with(":") || parsed.host.contains("%") {
+        fail etcd_err(false, 3, "invalid etcd authority")
+    }
+    if parsed.host.starts_with("[v") || parsed.host.starts_with("[V") {
+        fail etcd_err(false, 3, "unsupported etcd IP literal")
+    }
+    let port: u16 = match parsed.port {
+        .Some(p) => {
+            if p == 0u16 { fail etcd_err(false, 3, "invalid etcd port") }
+            p
+        },
+        .None => 2379u16,
+    }
+    let is_v6 = parsed.host.len() >= 2 && parsed.host.byte(0) == '[' && parsed.host.byte(parsed.host.len() - 1) == ']'
+    let host = if is_v6 {
+        parsed.host[1..parsed.host.len() - 1].clone()
+    } else {
+        parsed.host.to_owned()
+    }
+    Endpoint { host: host, port: port, authority: authority }
+}
+
+pub struct TlsConfig {
+    pub ca_path: str = "ca.crt",
+    pub cert_path: str = "client.crt",
+    pub key_path: str = "client.key",
+    pub timeout_ms: i64 = 5000,
+    pub expected_cluster_id: Option<ClusterId> = .None,
+}
+
+/// Live mTLS HTTP/2 gRPC connection to a single etcd v3 endpoint.
+linear struct EtcdConn {
+    priv endpoint: Endpoint,
+    priv transport: etcd.tls.TlsConn,
+    priv h2: http.H2Conn,
+    priv rx: std.bytes.Bytes,
+    priv cluster_id: Option<ClusterId>,
+    priv draining: bool,
+    priv broken: bool,
+}
+
+const RANGE_CHUNK_SIZE: i64 = 64
+const PAGE_COMPACTION_RESTARTS: u64 = 3
+const RANGE_PATH: str = "/etcdserverpb.KV/Range"
+
+fn deadline_ms(tls: TlsConfig) -> i64 needs { std.sys.Clock } fails { EtcdError } {
+    if tls.timeout_ms <= 0 { fail etcd_err(false, 3, "invalid etcd timeout") }
+    clock_ms().saturating_add(tls.timeout_ms)
+}
+
+fn clock_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+fn remaining_ms(deadline: i64, outcome: CommitOutcome) -> i64 needs { std.sys.Clock } fails { EtcdError } {
+    let remaining = deadline - clock_ms()
+    if remaining <= 0 {
+        fail from_status(grpc.Status.deadline_exceeded("etcd RPC timed out"), outcome)
+    }
+    remaining
+}
+
+fn flush_out(mut c: EtcdConn, mut out: std.bytes.Bytes, remaining: i64, outcome: CommitOutcome) needs { etcd.tls.TlsSys } fails { EtcdError } {
+    if out.len() == 0 { return }
+    let rc = c.transport.write(out.view_of(), remaining)
+    if rc == -2 {
+        fail from_status(grpc.Status.deadline_exceeded("etcd write timed out"), outcome)
+    }
+    if rc != out.len().to_i64() {
+        fail from_status(grpc.Status.unavailable("etcd TLS write failed"), outcome)
+    }
+    out.consume(out.len())
+}
+
+fn connect_at(endpoint_url: str, tls: TlsConfig, expected_cluster: Option<ClusterId>, deadline: i64) -> EtcdConn needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
+    let ep = parse_https_endpoint(endpoint_url)?
+    let rem = remaining_ms(deadline, .Known)?
+    let transport = try {
+        etcd.tls.connect_mtls(ep.host, ep.port, tls.ca_path, tls.cert_path, tls.key_path, rem)?
+    } catch {
+        err => {
+            let unavail = err.code == -2 || err.code == -12 || err.code == -13
+            fail etcd_err(unavail, if unavail { 14 } else { 9 }, err.message)
+        },
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    let h2_cfg = http.H2Config.streaming()
+    h2_cfg.max_streams = 1
+    let h2 = http.H2Conn.open(.Client, h2_cfg, mut out)
+    let c = EtcdConn {
+        endpoint: ep,
+        transport: move transport,
+        h2: h2,
+        rx: std.bytes.Bytes.with_capacity(16384),
+        cluster_id: expected_cluster,
+        draining: false,
+        broken: false,
+    }
+    try {
+        flush_out(mut c, mut out, remaining_ms(deadline, .Known)?, .Known)?
+        // Status is read-only and available to scoped etcd clients, unlike a
+        // Range probe against a key outside their role's assigned prefixes.
+        let raw = c.unary_at("/etcdserverpb.Maintenance/Status", b"", deadline, .ReadOnly)?
+        let header = try {
+            etcd.pb.decode_status_header(raw.view_of())?
+        } catch {
+            err => fail etcd_err(false, if err.resource_exhausted { 8 } else { 13 }, err.message),
+        }
+        c.verify_cluster(header, .Known)?
+    } catch {
+        err => {
+            c.broken = true
+            EtcdConn.close(move c)
+            fail err
+        },
+    }
+    move c
+}
+
+fn EtcdConn.close(move c: EtcdConn) needs { etcd.tls.TlsSys } {
+    let EtcdConn { transport, broken, .. } = move c
+    if broken {
+        etcd.tls.TlsConn.abort(move transport)
+    } else {
+        etcd.tls.TlsConn.close(move transport)
+    }
+}
+
+fn EtcdConn.verify_cluster(mut c: EtcdConn, header: etcd.pb.ResponseHeader, outcome: CommitOutcome) fails { EtcdError } {
+    let received = ClusterId.check(header.cluster_id)
+    if received is .None || (c.cluster_id is .Some(_) && received != c.cluster_id) {
+        c.broken = true
+        fail from_status(grpc.Status.failed_precondition("etcd cluster identity mismatch"), outcome)
+    }
+    // Initial Status pins an unenrolled connection; later replies cannot repin it.
+    c.cluster_id = received
+}
+
+fn h2_reset_err(code: u32, outcome: CommitOutcome) -> EtcdError {
+    // REFUSED_STREAM guarantees the server did not process the request.
+    from_status(grpc.Status.h2_reset(code), if code == 7u32 { .Known } else { outcome })
+}
+
+fn grpc_rejection(status: grpc.Status, outcome: CommitOutcome) -> EtcdError {
+    // Well-formed application rejections with a definitive non-commit outcome.
+    let rejected = match status.code {
+        .InvalidArgument | .NotFound | .AlreadyExists | .PermissionDenied | .FailedPrecondition
+            | .Aborted | .OutOfRange | .Unimplemented | .Unauthenticated => true,
+        _ => false,
+    }
+    from_status(status, if rejected { .Known } else { outcome })
+}
+
+fn check_http_reply(status: u16, content: grpc.ContentType) fails { grpc.Status } {
+    if status != 200u16 { fail grpc.Status.http_fallback(status) }
+    if !content.is_grpc() { fail grpc.Status.unimplemented("unsupported etcd response content type") }
+}
+
+fn initial_reply(mut call: grpc.CallState, headers: Vec<http.H2Field>) fails { grpc.Status } {
+    let head = grpc.parse_response_headers(headers)?
+    check_http_reply(head.http_status, head.content_type)?
+    call.apply_initial_headers(move head)?
+}
+
+fn trailers_only_reply(mut call: grpc.CallState, headers: Vec<http.H2Field>) fails { grpc.Status } {
+    let only = grpc.parse_trailers_only(headers)?
+    check_http_reply(only.http_status, only.content_type)?
+    call.apply_trailers_only(only)
+}
+
+fn finish_reply(mut call: grpc.CallState, trailers: Vec<http.H2Field>) fails { grpc.Status } {
+    let parsed = grpc.parse_trailers(trailers)?
+    call.apply_trailers(parsed)
+}
+
+fn complete_reply(mut call: grpc.CallState, outcome: CommitOutcome) -> Vec<u8> fails { EtcdError } {
+    if call.terminal_status() is .Some(status) {
+        if !status.is_ok() { fail grpc_rejection(status, outcome) }
+        if call.take_message() is .Some(body) { return body }
+    }
+    fail from_status(grpc.Status.internal("missing gRPC unary response message"), outcome)
+}
+
+fn EtcdConn.unary_at(mut c: EtcdConn, path: str, request_pb: [u8], deadline: i64, mode: TxnMode) -> Vec<u8> needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
+    if c.broken || c.draining {
+        fail etcd_err(true, 14, "etcd connection is not reusable")
+    }
+    let lim = grpc.EnvelopeLimits.default()
+    let framed = try {
+        grpc.frame_message(request_pb, .Identity, lim)?
+    } catch {
+        status => fail from_status(status, .Known),
+    }
+    let remaining = remaining_ms(deadline, .Known)?
+    let headers = try {
+        let opts = grpc.CallOptions.default().with_timeout_ms(remaining.to_u64())
+        grpc.request_headers(path, "https", c.endpoint.authority, move opts, 0u64)?
+    } catch {
+        status => fail from_status(status, .Known),
+    }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let stream_id = try {
+        let sid = c.h2.open_stream(move headers, false, mut out)?
+        c.h2.send_data(sid, framed.view_of(), true, mut out)?
+        sid
+    } catch {
+        err => {
+            c.broken = true
+            fail h2_reset_err(err.code.to_u32(), .Known)
+        },
+    }
+    // The connection is not reusable until the request ends with valid trailers.
+    c.broken = true
+    let outcome = mode.after_submission()
+    flush_out(mut c, mut out, remaining_ms(deadline, .Known)?, outcome)?
+    c.receive_reply(stream_id, mut out, deadline, outcome, lim)?
+}
+
+fn EtcdConn.receive_reply(mut c: EtcdConn, stream_id: u32, mut out: std.bytes.Bytes, deadline: i64, outcome: CommitOutcome, lim: grpc.EnvelopeLimits) -> Vec<u8> needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
+    let call = grpc.CallState.new(stream_id, deadline.to_u64(), .Identity, lim, 1u64, lim.max_recv_message_bytes)
+    let scratch: [u8; 16384] = [0u8; 16384]
+    loop {
+        let _ = remaining_ms(deadline, outcome)?
+        let at: u64 = 0
+        let ev = try {
+            c.h2.receive_stream(c.rx.view_of(), mut at, mut out)?
+        } catch {
+            err => fail from_status(grpc.Status.h2_reset(err.code.to_u32()), outcome),
+        }
+        if at > 0 { c.rx.consume(at) }
+        let need_input = ev is .None
+        if ev is .Some(.Reset { stream, code }) {
+            if stream == stream_id {
+                // Discard this stream along with any pending controls so that a
+                // subsequent call never starts with missing HTTP/2 flow credit.
+                fail h2_reset_err(code, outcome)
+            }
+        }
+        if ev is .Some(.GoAway { last, code }) {
+            c.draining = true
+            if code != 0u32 {
+                fail from_status(grpc.Status.h2_reset(code), if stream_id <= last { outcome } else { .Known })
+            }
+            if stream_id > last {
+                c.broken = false
+                fail etcd_err(true, 14, "etcd connection drained before processing the RPC")
+            }
+        }
+        try {
+            match move ev {
+                .Some(.Headers { stream, headers, end_stream }) if stream == stream_id => {
+                    if end_stream {
+                        trailers_only_reply(mut call, headers)?
+                    } else {
+                        initial_reply(mut call, headers)?
+                    }
+                },
+                .Some(.Data { stream, bytes, end_stream }) if stream == stream_id => {
+                    call.feed_data(bytes.view_of())?
+                    try {
+                        c.h2.release_stream_capacity(stream, bytes.len(), mut out)?
+                    } catch {
+                        err => fail grpc.Status.h2_reset(err.code.to_u32()),
+                    }
+                    if end_stream { call.apply_end_without_trailers() }
+                },
+                .Some(.Trailers { stream, trailers }) if stream == stream_id => {
+                    finish_reply(mut call, trailers)?
+                },
+                _ => (),
+            }
+        } catch {
+            status => fail from_status(status, outcome),
+        }
+        if call.is_finished() {
+            // A pending WINDOW_UPDATE or ACK failure must not hide a definitive reply.
+            c.broken = c.h2.active() != 0u64
+            if !c.broken && !c.draining && out.len() > 0 {
+                let control_write: Result<(), EtcdError> = try {
+                    .Ok(flush_out(mut c, mut out, remaining_ms(deadline, outcome)?, outcome)?)
+                } catch {
+                    err => .Err(err),
+                }
+                if control_write is .Err(_) { c.broken = true }
+            }
+            return complete_reply(mut call, outcome)?
+        }
+        if out.len() > 0 { flush_out(mut c, mut out, remaining_ms(deadline, outcome)?, outcome)? }
+        if need_input {
+            let rem = remaining_ms(deadline, outcome)?
+            let got = c.transport.read(mut scratch, rem)
+            if got > 0 {
+                c.rx.push_bytes(scratch[0..got.to_u64()])
+                continue
+            }
+            if got == -2 {
+                fail from_status(grpc.Status.deadline_exceeded("etcd read timed out"), outcome)
+            }
+            fail from_status(grpc.Status.unavailable("etcd TLS connection lost"), outcome)
+        }
+    }
+}
+
+fn decode_range(raw: [u8]) -> etcd.pb.RangeResponse fails { EtcdError } {
+    try {
+        etcd.pb.decode_range_response(raw)?
+    } catch {
+        err => fail etcd_err(false, if err.resource_exhausted { 8 } else { 13 }, err.message),
+    }
+}
+
+fn byte_less(a: [u8], b: [u8]) -> bool {
+    for i in 0..std.num.min<u64>(a.len(), b.len()) {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len() < b.len()
+}
+
+fn check_range(page: etcd.pb.RangeResponse, start: [u8], end: [u8], limit: i64, revision: i64) fails { EtcdError } {
+    let n = page.kvs.len().to_i64()
+    if n > limit || page.more != (page.count > n) || page.count < n
+        || (page.more && (n != limit || end.len() == 0)) || page.header.revision < revision {
+        fail etcd_err(false, 13, "invalid etcd range page")
+    }
+    let snapshot = if revision > 0 { revision } else { page.header.revision }
+    let unbounded = std.bytes.eq(end, [0u8])
+    for i in 0..page.kvs.len() {
+        let kv = page.kvs[i]
+        let key = kv.key.view_of()
+        if key.len() == 0 || kv.create_revision <= 0 || kv.mod_revision < kv.create_revision
+            || kv.mod_revision > snapshot || kv.version <= 0 {
+            fail etcd_err(false, 13, "invalid etcd key-value metadata")
+        }
+        if end.len() == 0 {
+            if !std.bytes.eq(key, start) { fail etcd_err(false, 13, "etcd returned a different key") }
+        } else {
+            let unordered = i > 0 && !byte_less(page.kvs[i - 1].key.view_of(), key)
+            if unordered || byte_less(key, start) || (!unbounded && !byte_less(key, end)) {
+                fail etcd_err(false, 13, "etcd returned an unordered or out-of-range key")
+            }
+        }
+    }
+}
+
+fn EtcdConn.range_at(mut c: EtcdConn, start: [u8], end: [u8], limit: i64, rev: i64, mode: etcd.pb.RangeMode, deadline: i64) -> etcd.pb.RangeResponse needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
+    let req = etcd.pb.encode_range_page(start, end, limit, rev, mode)
+    let raw = c.unary_at(RANGE_PATH, req.view_of(), deadline, .ReadOnly)?
+    let page = decode_range(raw.view_of())?
+    c.verify_cluster(page.header, .Known)?
+    page
+}
+
+fn EtcdConn.txn_at(mut c: EtcdConn, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], deadline: i64, mode: TxnMode) -> etcd.pb.TxnResponse needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
+    let req = etcd.pb.encode_txn_request(checks, ops)
+    let raw = c.unary_at("/etcdserverpb.KV/Txn", req.view_of(), deadline, mode)?
+    let outcome = mode.after_submission()
+    let result = try {
+        etcd.pb.decode_txn_response(raw.view_of(), ops)?
+    } catch {
+        err => fail from_status(grpc.Status.new(if err.resource_exhausted { .ResourceExhausted } else { .Internal }, err.message), outcome),
+    }
+    c.verify_cluster(result.header, outcome)?
+    if result.succeeded && mode is .ReadOnly {
+        for i in 0..ops.len() {
+            check_read_range(ops[i], result.range_results[i])?
+        }
+    }
+    result
+}
+
+fn check_read_range(op: etcd.pb.TxnOp, range: etcd.pb.RangeResponse) fails { EtcdError } {
+    match op {
+        .Range { key } => check_range(range, key.view_of(), b"", 1, 0)?,
+        .RangePrefix { prefix, limit } => {
+            let start = range_start(prefix.view_of())
+            let end = etcd.pb.prefix_end(prefix.view_of())
+            check_range(range, start.view_of(), end.view_of(), limit, 0)?
+        },
+        _ => fail etcd_err(false, 3, "not an etcd read"),
+    }
+}
+
+fn range_start(prefix: [u8]) -> Vec<u8> {
+    // An empty prefix means the full keyspace; etcd does not accept empty keys.
+    if prefix.len() == 0 { [0u8] } else { prefix.to_vec() }
+}
+
+fn validate_txn(checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode) -> TxnMode fails { EtcdError } {
+    for i in 0..checks.len() {
+        if checks[i].key.len() == 0 { fail etcd_err(false, 3, "empty etcd comparison key") }
+    }
+    let mutates = false
+    let reads = false
+    for i in 0..ops.len() {
+        match ops[i] {
+            .Put { key, .. } | .Delete { key } => {
+                if allowed is .ReadOnly { fail etcd_err(false, 3, "cannot mutate etcd in a snapshot") }
+                if key.len() == 0 { fail etcd_err(false, 3, "empty etcd mutation key") }
+                mutates = true
+            },
+            .Range { key } => {
+                if key.len() == 0 { fail etcd_err(false, 3, "empty etcd range key") }
+                reads = true
+            },
+            .RangePrefix { limit, .. } => {
+                if limit <= 0 || limit == std.i64.MAX { fail etcd_err(false, 3, "invalid etcd range limit") }
+                reads = true
+            },
+        }
+    }
+    if mutates && reads { fail etcd_err(false, 3, "cannot mix targeted reads and etcd mutations") }
+    if mutates { .Mutating } else { .ReadOnly }
+}
+
+// --- Etcd capabilities and live connection pooling ---
+
+/// Exclusive cursor within a prefix. Supply the suffix, not the full key.
+pub enum PageCursor {
+    First,
+    After { suffix: str },
+    Before { suffix: str },
+}
+
+pub struct KeyPage {
+    pub range: etcd.pb.RangeResponse,
+    /// At least one key on the excluded side, including the anchor itself.
+    pub opposite: bool,
+}
+
+/// Range operations to execute together at one etcd revision.
+pub struct ReadBatch {
+    priv ranges: Vec<etcd.pb.TxnOp>,
+}
+
+pub fn ReadBatch.new(capacity: u64) -> ReadBatch {
+    ReadBatch { ranges: Vec.with_capacity<etcd.pb.TxnOp>(capacity) }
+}
+
+pub fn ReadBatch.key(mut batch: ReadBatch, key: str) {
+    batch.ranges.push(.Range { key: etcd.pb.str_bytes(key) })
+}
+
+pub fn ReadBatch.prefix(mut batch: ReadBatch, prefix: str, limit: i64) {
+    batch.ranges.push(.RangePrefix { prefix: etcd.pb.str_bytes(prefix), limit })
+}
+
+pub fn ReadBatch.ops(batch: ReadBatch) -> [etcd.pb.TxnOp] {
+    batch.ranges.view_of()
+}
+
+pub fn ReadBatch.len(batch: ReadBatch) -> u64 {
+    batch.ranges.len()
+}
+
+pub service EtcdRead {
+    fn get(key: str) -> etcd.pb.RangeResponse fails { EtcdError };
+    /// Returns at most `limit` keys in ascending order, with `count` and `more`
+    /// describing matches in the requested direction.
+    fn get_page(prefix: str, cursor: PageCursor, limit: i64) -> KeyPage fails { EtcdError };
+    /// Compares and reads at one revision. If any comparison fails, no ranges are returned.
+    fn snapshot(checks: [etcd.pb.Compare], reads: ReadBatch) -> etcd.pb.TxnResponse fails { EtcdError };
+}
+
+pub service EtcdWrite {
+    fn txn(checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp]) -> etcd.pb.TxnResponse fails { EtcdError };
+}
+
+pub bundle Etcd = { EtcdRead, EtcdWrite }
+
+struct LiveEtcdState {
+    endpoint: str = "https://127.0.0.1:2379",
+    tls: TlsConfig = TlsConfig {},
+    conn: Option<EtcdConn> = .None,
+    cluster_id: Option<ClusterId> = .None,
+}
+
+fn LiveEtcdState.checkout(mut s: LiveEtcdState, deadline: i64) -> EtcdConn needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
+    let conn = std.mem.replace<Option<EtcdConn>>(mut s.conn, .None)
+    match move conn {
+        .Some(current) => move current,
+        .None => {
+            let created = connect_at(s.endpoint, s.tls, s.cluster_id, deadline)?
+            s.cluster_id = created.cluster_id
+            move created
+        },
+    }
+}
+
+fn LiveEtcdState.checkin(mut s: LiveEtcdState, move c: EtcdConn) needs { etcd.tls.TlsSys } {
+    if c.broken || c.draining {
+        EtcdConn.close(move c)
+    } else {
+        s.replace_conn(.Some(move c))
+    }
+}
+
+fn LiveEtcdState.close(mut s: LiveEtcdState) needs { etcd.tls.TlsSys } {
+    s.replace_conn(.None)
+}
+
+fn LiveEtcdState.replace_conn(mut s: LiveEtcdState, move conn: Option<EtcdConn>) needs { etcd.tls.TlsSys } {
+    let previous = std.mem.replace<Option<EtcdConn>>(mut s.conn, move conn)
+    match move previous {
+        .Some(c) => EtcdConn.close(move c),
+        .None => (),
+    }
+}
+
+fn release_live_state(move st: Shared<Mutex<LiveEtcdState>>) needs { etcd.tls.TlsSys } {
+    Shared.release_mutex_with<LiveEtcdState>(move st, |move s: LiveEtcdState| {
+        let LiveEtcdState { conn, .. } = move s
+        match move conn {
+            .Some(c) => EtcdConn.close(move c),
+            .None => (),
+        }
+    })
+}
+
+fn LiveEtcdState.get_page(mut s: LiveEtcdState, prefix: str, cursor: PageCursor, limit: i64) -> KeyPage needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
+    let deadline = deadline_ms(s.tls)?
+    scan_page(prefix, cursor, limit) { start, end, n, rev, mode =>
+        try s.range(start, end, n, rev, mode, deadline)
+    }?
+}
+
+fn live_txn(st: Shared<Mutex<LiveEtcdState>>, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode)
+    -> etcd.pb.TxnResponse needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
+    let mode = validate_txn(checks, ops, allowed)?
+    let res = Shared.with_mutex<LiveEtcdState, Result<etcd.pb.TxnResponse, EtcdError>>(st) { mut s =>
+        let deadline = try { deadline_ms(s.tls)? } catch { err => return .Err(err) }
+        let conn = try { s.checkout(deadline)? } catch { err => return .Err(err) }
+        let r: Result<etcd.pb.TxnResponse, EtcdError> = try {
+            .Ok(conn.txn_at(checks, ops, deadline, mode)?)
+        } catch {
+            err => .Err(err),
+        }
+        s.checkin(move conn)
+        r
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+}
+
+pub service EtcdLiveCtrl {
+    fn configure(endpoint: str, tls: TlsConfig);
+    fn connect_now() fails { EtcdError };
+    fn reset_connection();
+    fn cluster_id() -> Option<ClusterId>;
+}
+
+pub layer Etcd.Live: EtcdRead, EtcdWrite, EtcdLiveCtrl needs { etcd.tls.TlsSys, std.sys.Clock } {
+    let st: Shared<Mutex<LiveEtcdState>> = Shared.new_mutex<LiveEtcdState>(LiveEtcdState {})
+    defer release_live_state(move st)
+
+    fn configure(endpoint: str, tls: TlsConfig) {
+        Shared.with_mutex<LiveEtcdState, ()>(st) { mut s =>
+            s.close()
+            if s.endpoint != endpoint || s.tls.expected_cluster_id != tls.expected_cluster_id {
+                s.cluster_id = tls.expected_cluster_id
+            }
+            s.endpoint = endpoint.clone()
+            s.tls = tls.clone()
+        }
+    }
+
+    fn reset_connection() {
+        Shared.with_mutex<LiveEtcdState, ()>(st) { mut s => s.close() }
+    }
+
+    fn cluster_id() -> Option<ClusterId> {
+        Shared.with_mutex<LiveEtcdState, Option<ClusterId>>(st) { mut s => s.cluster_id }
+    }
+
+    fn connect_now() fails { EtcdError } {
+        let res = Shared.with_mutex<LiveEtcdState, Result<(), EtcdError>>(st) { mut s =>
+            try {
+                let deadline = deadline_ms(s.tls)?
+                let c = s.checkout(deadline)?
+                s.checkin(move c)
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+        }
+        match move res {
+            .Ok(_) => (),
+            .Err(err) => fail err,
+        }
+    }
+
+    fn get(key: str) -> etcd.pb.RangeResponse fails { EtcdError } {
+        let res = Shared.with_mutex<LiveEtcdState, Result<etcd.pb.RangeResponse, EtcdError>>(st) { mut s =>
+            let kb = etcd.pb.str_bytes(key)
+            try {
+                let deadline = deadline_ms(s.tls)?
+                let page = s.range(kb.view_of(), b"", 1, 0, .Values, deadline)?
+                check_range(page, kb.view_of(), b"", 1, 0)?
+                .Ok(move page)
+            } catch {
+                err => .Err(err),
+            }
+        }
+        match move res {
+            .Ok(page) => page,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn get_page(prefix: str, cursor: PageCursor, limit: i64) -> KeyPage fails { EtcdError } {
+        let res = Shared.with_mutex<LiveEtcdState, Result<KeyPage, EtcdError>>(st) { mut s =>
+            try { .Ok(s.get_page(prefix, cursor, limit)?) } catch { err => .Err(err) }
+        }
+        match move res {
+            .Ok(page) => page,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn snapshot(checks: [etcd.pb.Compare], reads: ReadBatch) -> etcd.pb.TxnResponse fails { EtcdError } {
+        live_txn(st, checks, reads.ops(), .ReadOnly)?
+    }
+
+    fn txn(checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp]) -> etcd.pb.TxnResponse fails { EtcdError } {
+        live_txn(st, checks, ops, .Mutating)?
+    }
+}
+
+test "parse_https_endpoint rejects plaintext and parses ipv4/ipv6" {
+    let ep = parse_https_endpoint("https://127.0.0.1:2379")?
+    assert ep.host == "127.0.0.1" && ep.port == 2379u16 && ep.authority == "127.0.0.1:2379"
+
+    let v6 = parse_https_endpoint("https://[::1]:2379")?
+    assert v6.host == "::1" && v6.port == 2379u16
+
+    let rejected = try {
+        let _ = parse_https_endpoint("http://127.0.0.1:2379")?
+        false
+    } catch {
+        err => !err.unavailable,
+    }
+    assert rejected
+
+    let bad: Vec<str> = [
+        "https://user@etcd:2379", "https://@etcd:2379", "https://etcd:2379/scope",
+        "https://etcd:2379?", "https://etcd:2379#fragment", "https://etcd:",
+    ]
+    for i in 0..bad.len() {
+        let permanent = try {
+            let _ = parse_https_endpoint(bad[i])?
+            false
+        } catch {
+            err => err.grpc_code == 3 && !err.unavailable,
+        }
+        assert permanent
+    }
+}
+
+priv fn range_item(key: str, revision: i64) -> etcd.pb.KeyValue {
+    etcd.pb.KeyValue { key: etcd.pb.str_bytes(key), create_revision: revision, mod_revision: revision, version: 1 }
+}
+
+test "etcd forward chunks retain the initial revision despite an advancing server header" {
+    let cursor: PageCursor = .After("00000000-0000-0000-0000-000000000001")
+    let scan = PageScan { bounds: page_bounds("p/", cursor), limit: 2, chunk_limit: 1 }
+    let first = etcd.pb.RangeResponse {
+        header: etcd.pb.ResponseHeader { revision: 42 },
+        kvs: [range_item("p/00000000-0000-0000-0000-000000000001", 41)],
+        count: 2,
+        more: true,
+    }
+    let duplicate = first.clone()
+    let included_cursor = try {
+        let _ = scan.append(move duplicate)?
+        false
+    } catch {
+        err => err.grpc_code == 13,
+    }
+    assert included_cursor
+    first.kvs[0] = range_item("p/00000000-0000-0000-0000-000000000002", 41)
+    assert !scan.append(move first)?
+
+    let second = etcd.pb.RangeResponse {
+        header: etcd.pb.ResponseHeader { revision: 49 },
+        kvs: [range_item("p/00000000-0000-0000-0000-000000000003", 47)],
+        count: 1,
+    }
+    let invalid = second.clone()
+    let future_key = try {
+        let _ = scan.append(move invalid)?
+        false
+    } catch {
+        err => err.grpc_code == 13,
+    }
+    assert future_key
+    second.kvs[0] = range_item("p/00000000-0000-0000-0000-000000000003", 42)
+    assert scan.append(move second)?
+    let page = PageScan.finish(move scan)
+    assert page.header.revision == 42
+    assert page.count == 2 && !page.more
+    assert std.bytes.eq(page.kvs[0].key.view_of(), b"p/00000000-0000-0000-0000-000000000002")
+    assert std.bytes.eq(page.kvs[1].key.view_of(), b"p/00000000-0000-0000-0000-000000000003")
+}
+
+test "a prefix scan advances past the last mixed key without losing its original revision" {
+    let scan = PageScan { bounds: page_bounds("lab/", .First), limit: std.i64.MAX, chunk_limit: 2 }
+    let first = etcd.pb.RangeResponse {
+        header: etcd.pb.ResponseHeader { revision: 7 },
+        kvs: [range_item("lab/capacity", 5), range_item("lab/operations/a", 6)],
+        count: 3, more: true,
+    }
+    assert !scan.append(move first)?
+    assert std.bytes.eq(scan.bounds.start.view_of(), b"lab/operations/a\x00")
+    let tail = etcd.pb.RangeResponse {
+        header: etcd.pb.ResponseHeader { revision: 12 },
+        kvs: [range_item("lab/operations/b", 10)], count: 1,
+    }
+    let newer = tail.clone()
+    assert (try scan.append(move newer)) is .Err(_)
+    tail.kvs[0] = range_item("lab/operations/b", 7)
+    assert scan.append(move tail)?
+    let snapshot = PageScan.finish(move scan)
+    assert snapshot.header.revision == 7 && !snapshot.more && snapshot.kvs.len() == 3
+    assert snapshot.kvs[1].mod_revision == 6 && snapshot.kvs[2].mod_revision == 7
+}
+
+test "etcd narrowed backward window checks its pinned count and excludes the anchor" {
+    let cursor: PageCursor = .Before("00000000-0000-0000-0000-000000000005")
+    let scan = PageScan {
+        bounds: page_bounds("p/", cursor), limit: 2, chunk_limit: 1,
+        total: 4, skipped: 2, header: etcd.pb.ResponseHeader { revision: 42 },
+    }
+    let first = etcd.pb.RangeResponse {
+        header: etcd.pb.ResponseHeader { revision: 43 },
+        kvs: [range_item("p/00000000-0000-0000-0000-000000000003", 40)],
+        count: 3, more: true,
+    }
+    let invalid = first.clone()
+    let rejected = try { let _ = scan.append(move invalid)?; false } catch { err => err.grpc_code == 13 }
+    assert rejected
+    first.count = 2
+    assert !scan.append(move first)?
+    let last = etcd.pb.RangeResponse {
+        header: etcd.pb.ResponseHeader { revision: 44 },
+        kvs: [range_item("p/00000000-0000-0000-0000-000000000005", 42)],
+        count: 1,
+    }
+    let overlap = last.clone()
+    let outside = try { let _ = scan.append(move overlap)?; false } catch { err => err.grpc_code == 13 }
+    assert outside
+    last.kvs[0] = range_item("p/00000000-0000-0000-0000-000000000004", 42)
+    assert scan.append(move last)?
+    let page = PageScan.finish(move scan)
+    assert page.count == 4 && page.more && page.header.revision == 42
+    assert std.bytes.eq(page.kvs[0].key.view_of(), b"p/00000000-0000-0000-0000-000000000003")
+    assert std.bytes.eq(page.kvs[1].key.view_of(), b"p/00000000-0000-0000-0000-000000000004")
+}
+
+test "etcd pagination keeps its cursor on exhaustion but discards a compacted snapshot" {
+    let cursor: PageCursor = .Before("00000000-0000-0000-0000-000000000005")
+    let scan = PageScan { bounds: page_bounds("p/", cursor), limit: 3 }
+    scan.recover("p/", cursor, .Values, etcd_err(false, 8, "received message exceeds limit"))?
+    let page = etcd.pb.RangeResponse {
+        header: etcd.pb.ResponseHeader { revision: 42 },
+        kvs: [range_item("p/00000000-0000-0000-0000-000000000004", 41)],
+        count: 2,
+        more: true,
+    }
+    assert !scan.append(move page)?
+    let single = try {
+        scan.recover("p/", cursor, .Values, etcd_err(false, 8, "received message exceeds limit"))?
+        false
+    } catch {
+        err => err.grpc_code == 8 && !err.unavailable,
+    }
+    assert single
+    assert scan.header.revision == 42
+    assert std.bytes.eq(scan.bounds.start.view_of(), b"p/00000000-0000-0000-0000-000000000004\x00")
+    scan.recover("p/", cursor, .Values, etcd_err(false, 11, "etcdserver: mvcc: required revision has been compacted"))?
+    let latest = etcd.pb.RangeResponse {
+        header: etcd.pb.ResponseHeader { revision: 49 },
+        kvs: [range_item("p/00000000-0000-0000-0000-000000000004", 48)],
+        count: 1,
+    }
+    assert scan.append(move latest)?
+    let result = PageScan.finish(move scan)
+    assert result.header.revision == 49 && result.count == 1 && !result.more
+    assert result.kvs.len() == 1 && result.kvs[0].mod_revision == 48
+}
+
+test "etcd refused stream differs from an ambiguous or permanently rejected mutation" {
+    let refused = h2_reset_err(7u32, .Indeterminate)
+    assert refused.unavailable && !refused.ambiguous
+    let protocol = h2_reset_err(1u32, .Indeterminate)
+    assert !protocol.unavailable && protocol.ambiguous
+    let rejected = grpc_rejection(grpc.Status.permission_denied("denied"), .Indeterminate)
+    assert !rejected.unavailable && !rejected.ambiguous
+    let limit = grpc_rejection(grpc.Status.resource_exhausted("too large"), .Indeterminate)
+    assert !limit.unavailable && limit.ambiguous
+}
+
+test "etcd gRPC rejects duplicate status and unsupported HTTP before accepting a reply" {
+    let lim = grpc.EnvelopeLimits.default()
+    let call = grpc.CallState.new(1u32, 10u64, .Identity, lim, 1u64, lim.max_recv_message_bytes)
+    let headers: Vec<http.H2Field> = [
+        http.H2Field { name: b":status", value: b"200" },
+        http.H2Field { name: b"content-type", value: b"application/grpc+proto" },
+    ]
+    initial_reply(mut call, headers)?
+    let duplicate: Vec<http.H2Field> = [
+        http.H2Field { name: b"grpc-status", value: b"0" },
+        http.H2Field { name: b"grpc-status", value: b"13" },
+    ]
+    let malformed = try {
+        finish_reply(mut call, duplicate)?
+        ""
+    } catch { err => err.message.clone() }
+    assert malformed == "duplicate grpc-status"
+
+    let upstream: Vec<http.H2Field> = [
+        http.H2Field { name: b":status", value: b"403" },
+        http.H2Field { name: b"content-type", value: b"application/grpc" },
+        http.H2Field { name: b"grpc-status", value: b"0" },
+    ]
+    let refused = try {
+        trailers_only_reply(mut call, upstream)?
+        ""
+    } catch {
+        err => if err.code is .PermissionDenied { err.message.clone() } else { "" },
+    }
+    assert refused == "missing grpc-status"
+}
+
+test "etcd gRPC gzip honors the decoded-message limit" {
+    let framed = grpc.frame_message(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .Gzip, grpc.EnvelopeLimits.default())?
+    let headers: Vec<http.H2Field> = [
+        http.H2Field { name: b":status", value: b"200" },
+        http.H2Field { name: b"content-type", value: b"application/grpc" },
+        http.H2Field { name: b"grpc-encoding", value: b"gzip" },
+    ]
+    let lim = grpc.EnvelopeLimits { max_recv_message_bytes: 16u64 }
+    let call = grpc.CallState.new(1u32, 10u64, .Identity, lim, 1u64, lim.max_recv_message_bytes)
+    initial_reply(mut call, headers)?
+    let too_large = try {
+        call.feed_data(framed.view_of())?
+        false
+    } catch {
+        err => err.code is .ResourceExhausted,
+    }
+    assert too_large
+}

@@ -1,0 +1,19 @@
+Package {
+    name: "etcd"
+    ffi: Ffi {
+        symbols: [
+            "etcd_tls_connect"
+            "etcd_tls_write"
+            "etcd_tls_read"
+            "etcd_tls_close"
+            "etcd_tls_abort"
+            "etcd_tls_test_stalled_lookups"
+            "etcd_tls_test_shutdown_calls"
+        ]
+        linux: Link {
+            c_sources: ["tls_observers.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread"]
+            libs: ["ssl", "crypto", "pthread"]
+        }
+    }
+}
