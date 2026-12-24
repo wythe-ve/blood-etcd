@@ -1,0 +1,154 @@
+namespace etcd.live_tests
+
+priv fn check_cas(cluster: etcd.ClusterId) -> etcd.Image
+    needs { etcd.EtcdRead, etcd.EtcdWrite, std.test.Asserts } fails { etcd.EtcdError } {
+    let created = etcd.create("/live/cas", b"initial")?
+    assert created.succeeded
+    assert !etcd.create("/live/cas", b"duplicate")?.succeeded
+    let .Some(first) = etcd.get("/live/cas")? else { fail etcd.etcd_err(false, 13, "missing newly created key") }
+    assert std.bytes.eq(first.value.view_of(), b"initial") && first.version == 1
+    assert first.create_revision == created.header.revision && first.mod_revision == first.create_revision
+
+    let updated = etcd.replace("/live/cas", first.mod_revision, b"current")?
+    assert updated.succeeded && updated.header.revision > first.mod_revision
+    assert !etcd.replace("/live/cas", first.mod_revision, b"stale")?.succeeded
+
+    let reads = etcd.ReadBatch.new(2)
+    reads.key("/live/cas")
+    reads.prefix("/live/rehearsal/", 2)
+    let stale = etcd.pb.Compare { key: std.bytes.of_str("/live/cas"), target: .ModRevision(first.mod_revision) }
+    assert etcd.capture([stale], reads.clone())? is .None
+    let fresh = etcd.pb.Compare { key: std.bytes.of_str("/live/cas"), target: .ModRevision(updated.header.revision) }
+    let .Some(image) = etcd.capture([fresh], move reads)? else { fail etcd.etcd_err(false, 13, "fresh comparison failed") }
+    assert image.cluster() == cluster && image.revision() == updated.header.revision
+    move image
+}
+
+priv fn check_pages() needs { etcd.EtcdRead, etcd.EtcdWrite, std.test.Asserts } fails { etcd.EtcdError } {
+    for key in ["/live/page/z-last", "/live/page/a/deep", "/live/page/middle", "/live/page/a", "/live/page/aa"] {
+        assert etcd.put(key, b"seed")?.succeeded
+    }
+    assert etcd.put("/live/page0", b"outside")?.succeeded
+
+    let first = etcd.EtcdRead.get_page("/live/page/", .First, 2)?
+    assert first.range.kvs.len() == 2 && first.range.count == 5 && first.range.more && !first.opposite
+    assert std.bytes.eq(first.range.kvs[0].key.view_of(), b"/live/page/a")
+    assert std.bytes.eq(first.range.kvs[1].key.view_of(), b"/live/page/a/deep")
+
+    let after = etcd.EtcdRead.get_page("/live/page/", .After("a"), 2)?
+    assert after.range.kvs.len() == 2 && after.range.count == 4 && after.range.more && after.opposite
+    assert std.bytes.eq(after.range.kvs[0].key.view_of(), b"/live/page/a/deep")
+    assert std.bytes.eq(after.range.kvs[1].key.view_of(), b"/live/page/aa")
+
+    let before = etcd.EtcdRead.get_page("/live/page/", .Before("z-last"), 2)?
+    assert before.range.kvs.len() == 2 && before.range.count == 4 && before.range.more && before.opposite
+    assert std.bytes.eq(before.range.kvs[0].key.view_of(), b"/live/page/aa")
+    assert std.bytes.eq(before.range.kvs[1].key.view_of(), b"/live/page/middle")
+
+    let missing = etcd.EtcdRead.get_page("/live/page/", .Before("ab"), 2)?
+    assert missing.range.kvs.len() == 2 && missing.range.count == 3 && missing.range.more && missing.opposite
+    assert std.bytes.eq(missing.range.kvs[0].key.view_of(), b"/live/page/a/deep")
+    assert std.bytes.eq(missing.range.kvs[1].key.view_of(), b"/live/page/aa")
+}
+
+priv fn check_connection(endpoint: str, tls: etcd.TlsConfig, pki: str, cluster: etcd.ClusterId)
+    needs { etcd.EtcdLiveCtrl, etcd.EtcdRead, etcd.EtcdWrite, std.test.Asserts } fails { etcd.EtcdError } {
+    // Explicitly drop the healthy connection; the next read reconnects under the learned pin.
+    etcd.EtcdLiveCtrl.reset_connection()
+    assert etcd.EtcdLiveCtrl.cluster_id() == .Some(cluster)
+    assert etcd.get("/live/cas")? is .Some(_)
+
+    // The server certificate is valid for server authentication only.
+    let bad_tls = tls.clone()
+    bad_tls.cert_path = "${pki}/server.crt"
+    bad_tls.key_path = "${pki}/server.key"
+    etcd.EtcdLiveCtrl.configure(endpoint, bad_tls)
+    let refused = try {
+        let _ = etcd.put("/live/bad-client", b"must not be written")?
+        false
+    } catch { err => !err.ambiguous }
+    assert refused
+
+    let one: etcd.ClusterId = 1
+    let two: etcd.ClusterId = 2
+    let pinned = tls.clone()
+    pinned.expected_cluster_id = .Some(if cluster == one { two } else { one })
+    etcd.EtcdLiveCtrl.configure(endpoint, pinned)
+    let mismatch = try {
+        let _ = etcd.put("/live/bad-pin", b"must not be written")?
+        false
+    } catch { err => err.grpc_code == 9 && !err.unavailable && !err.ambiguous }
+    assert mismatch
+
+    pinned.expected_cluster_id = .Some(cluster)
+    etcd.EtcdLiveCtrl.configure(endpoint, pinned)
+    etcd.EtcdLiveCtrl.connect_now()?
+    assert etcd.EtcdLiveCtrl.cluster_id() == .Some(cluster)
+    let actual = etcd.EtcdRead.get("/live/cas")?
+    let cluster_number: u64 = cluster
+    assert actual.header.cluster_id == cluster_number && actual.kvs.len() == 1
+    assert std.bytes.eq(actual.kvs[0].value.view_of(), b"current")
+}
+
+priv fn check_delete_and_rejections()
+    needs { etcd.EtcdRead, etcd.EtcdWrite, std.test.Asserts } fails { etcd.EtcdError } {
+    let invalid = try {
+        let _ = etcd.replace("/live/invalid-revision", 0, b"must not be written")?
+        false
+    } catch { err => err.grpc_code == 3 && !err.ambiguous }
+    assert invalid
+
+    let repeated = std.bytes.of_str("/live/duplicate-key")
+    let duplicate = try {
+        let _ = etcd.EtcdWrite.txn([], [
+            .Put { key: repeated.clone(), value: std.bytes.of_str("first") },
+            .Put { key: repeated, value: std.bytes.of_str("second") },
+        ])?
+        false
+    } catch { err => err.grpc_code == 3 && !err.unavailable && !err.ambiguous }
+    assert duplicate
+
+    let inserted = etcd.put("/live/deleted", b"temporary")?
+    assert inserted.succeeded && etcd.get("/live/deleted")? is .Some(_)
+    let removed = etcd.delete("/live/deleted")?
+    assert removed.succeeded && removed.header.revision > inserted.header.revision
+    assert etcd.get("/live/deleted")? is .None
+}
+
+test "real etcd v3 KV over mutual TLS" {
+    provide { std.sys.Host, etcd.tls.TlsSys, etcd.Etcd.Live } {
+        let .Some(endpoint) = std.sys.Env.var("BLOOD_ETCD_LIVE_ENDPOINT") else {
+            fail std.sys.io_of(std.os.ENOENT, "run with integration/live.py")
+        }
+        let .Some(pki) = std.sys.Env.var("BLOOD_ETCD_LIVE_PKI") else {
+            fail std.sys.io_of(std.os.ENOENT, "run with integration/live.py")
+        }
+        let tls = etcd.TlsConfig {
+            ca_path: "${pki}/ca.crt",
+            cert_path: "${pki}/client.crt",
+            key_path: "${pki}/client.key",
+        }
+        etcd.EtcdLiveCtrl.configure(endpoint, tls)
+        etcd.EtcdLiveCtrl.connect_now()?
+        let .Some(cluster) = etcd.EtcdLiveCtrl.cluster_id() else { assert false; return }
+        let image = check_cas(cluster)?
+        let revision = image.revision()
+        provide { etcd.Etcd.Memory } {
+            etcd.Rehearsal.load(move image)
+            let .Some(saved) = etcd.get("/live/cas")? else { assert false; return }
+            assert saved.create_revision < revision && saved.mod_revision == revision
+            assert saved.version == 2 && std.bytes.eq(saved.value.view_of(), b"current")
+            assert etcd.replace("/live/cas", saved.mod_revision, b"planned")?.succeeded
+            assert etcd.create("/live/rehearsal/imagined", b"only in memory")?.succeeded
+            let .Some(planned) = etcd.get("/live/cas")? else { assert false; return }
+            assert planned.version == 3 && std.bytes.eq(planned.value.view_of(), b"planned")
+            assert (try etcd.get("/live/not-captured")) is .Err(_)
+        }
+        let .Some(actual) = etcd.get("/live/cas")? else { assert false; return }
+        assert actual.mod_revision == revision && std.bytes.eq(actual.value.view_of(), b"current")
+        assert etcd.get("/live/rehearsal/imagined")? is .None
+        check_pages()?
+        check_connection(endpoint, tls, pki, cluster)?
+        check_delete_and_rejections()?
+    }
+}

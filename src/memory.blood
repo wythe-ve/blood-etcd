@@ -312,6 +312,7 @@ pub layer Etcd.Memory: EtcdRead, EtcdWrite, Rehearsal {
     }
 
     fn get(key: str) -> etcd.pb.RangeResponse fails { EtcdError } {
+        check_key(key)?
         let read = Shared.with_mutex<MemKv, Option<etcd.pb.RangeResponse>>(kv) { mut st =>
             if st.covers(key, false) { .Some(st.get(key)) } else { .None }
         }

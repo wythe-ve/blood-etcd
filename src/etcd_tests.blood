@@ -1,0 +1,237 @@
+namespace etcd
+
+test "an empty exact key is not an empty prefix or a missing row" {
+    provide { Etcd.Memory } {
+        assert (try EtcdRead.get("")) is .Err(e) && e.grpc_code == 3 && !e.ambiguous
+        assert EtcdRead.get_page("", .First, 1)?.range.count == 0
+    }
+    provide { std.sys.Clock.Live, etcd.tls.TlsSys, Etcd.Live } {
+        // No transport setup should happen before local key validation.
+        EtcdLiveCtrl.configure("not an endpoint", TlsConfig {})
+        assert (try EtcdRead.get("")) is .Err(e) && e.message == "empty etcd key"
+    }
+}
+
+test "parse_https_endpoint rejects plaintext and parses ipv4/ipv6" {
+    let ep = parse_https_endpoint("https://127.0.0.1:2379")?
+    assert ep.host == "127.0.0.1" && ep.port == 2379u16 && ep.authority == "127.0.0.1:2379"
+
+    let v6 = parse_https_endpoint("https://[::1]:2379")?
+    assert v6.host == "::1" && v6.port == 2379u16
+
+    let rejected = try {
+        let _ = parse_https_endpoint("http://127.0.0.1:2379")?
+        false
+    } catch {
+        err => !err.unavailable,
+    }
+    assert rejected
+
+    let bad: Vec<str> = [
+        "https://user@etcd:2379", "https://@etcd:2379", "https://etcd:2379/scope",
+        "https://etcd:2379?", "https://etcd:2379#fragment", "https://etcd:",
+    ]
+    for i in 0..bad.len() {
+        let permanent = try {
+            let _ = parse_https_endpoint(bad[i])?
+            false
+        } catch {
+            err => err.grpc_code == 3 && !err.unavailable,
+        }
+        assert permanent
+    }
+}
+
+priv fn range_item(key: str, revision: i64) -> etcd.pb.KeyValue {
+    etcd.pb.KeyValue { key: etcd.pb.str_bytes(key), create_revision: revision, mod_revision: revision, version: 1 }
+}
+
+test "etcd forward chunks retain the initial revision despite an advancing server header" {
+    let cursor: PageCursor = .After("00000000-0000-0000-0000-000000000001")
+    let scan = PageScan { bounds: page_bounds("p/", cursor), limit: 2, chunk_limit: 1 }
+    let first = etcd.pb.RangeResponse {
+        header: etcd.pb.ResponseHeader { revision: 42 },
+        kvs: [range_item("p/00000000-0000-0000-0000-000000000001", 41)],
+        count: 2,
+        more: true,
+    }
+    let duplicate = first.clone()
+    let included_cursor = try {
+        let _ = scan.append(move duplicate)?
+        false
+    } catch {
+        err => err.grpc_code == 13,
+    }
+    assert included_cursor
+    first.kvs[0] = range_item("p/00000000-0000-0000-0000-000000000002", 41)
+    assert !scan.append(move first)?
+
+    let second = etcd.pb.RangeResponse {
+        header: etcd.pb.ResponseHeader { revision: 49 },
+        kvs: [range_item("p/00000000-0000-0000-0000-000000000003", 47)],
+        count: 1,
+    }
+    let invalid = second.clone()
+    let future_key = try {
+        let _ = scan.append(move invalid)?
+        false
+    } catch {
+        err => err.grpc_code == 13,
+    }
+    assert future_key
+    second.kvs[0] = range_item("p/00000000-0000-0000-0000-000000000003", 42)
+    assert scan.append(move second)?
+    let page = PageScan.finish(move scan)
+    assert page.header.revision == 42
+    assert page.count == 2 && !page.more
+    assert std.bytes.eq(page.kvs[0].key.view_of(), b"p/00000000-0000-0000-0000-000000000002")
+    assert std.bytes.eq(page.kvs[1].key.view_of(), b"p/00000000-0000-0000-0000-000000000003")
+}
+
+test "a prefix scan advances past the last mixed key without losing its original revision" {
+    let scan = PageScan { bounds: page_bounds("lab/", .First), limit: std.i64.MAX, chunk_limit: 2 }
+    let first = etcd.pb.RangeResponse {
+        header: etcd.pb.ResponseHeader { revision: 7 },
+        kvs: [range_item("lab/capacity", 5), range_item("lab/operations/a", 6)],
+        count: 3, more: true,
+    }
+    assert !scan.append(move first)?
+    assert std.bytes.eq(scan.bounds.start.view_of(), b"lab/operations/a\x00")
+    let tail = etcd.pb.RangeResponse {
+        header: etcd.pb.ResponseHeader { revision: 12 },
+        kvs: [range_item("lab/operations/b", 10)], count: 1,
+    }
+    let newer = tail.clone()
+    assert (try scan.append(move newer)) is .Err(_)
+    tail.kvs[0] = range_item("lab/operations/b", 7)
+    assert scan.append(move tail)?
+    let snapshot = PageScan.finish(move scan)
+    assert snapshot.header.revision == 7 && !snapshot.more && snapshot.kvs.len() == 3
+    assert snapshot.kvs[1].mod_revision == 6 && snapshot.kvs[2].mod_revision == 7
+}
+
+test "etcd narrowed backward window checks its pinned count and excludes the anchor" {
+    let cursor: PageCursor = .Before("00000000-0000-0000-0000-000000000005")
+    let scan = PageScan {
+        bounds: page_bounds("p/", cursor), limit: 2, chunk_limit: 1,
+        total: 4, skipped: 2, header: etcd.pb.ResponseHeader { revision: 42 },
+    }
+    let first = etcd.pb.RangeResponse {
+        header: etcd.pb.ResponseHeader { revision: 43 },
+        kvs: [range_item("p/00000000-0000-0000-0000-000000000003", 40)],
+        count: 3, more: true,
+    }
+    let invalid = first.clone()
+    let rejected = try { let _ = scan.append(move invalid)?; false } catch { err => err.grpc_code == 13 }
+    assert rejected
+    first.count = 2
+    assert !scan.append(move first)?
+    let last = etcd.pb.RangeResponse {
+        header: etcd.pb.ResponseHeader { revision: 44 },
+        kvs: [range_item("p/00000000-0000-0000-0000-000000000005", 42)],
+        count: 1,
+    }
+    let overlap = last.clone()
+    let outside = try { let _ = scan.append(move overlap)?; false } catch { err => err.grpc_code == 13 }
+    assert outside
+    last.kvs[0] = range_item("p/00000000-0000-0000-0000-000000000004", 42)
+    assert scan.append(move last)?
+    let page = PageScan.finish(move scan)
+    assert page.count == 4 && page.more && page.header.revision == 42
+    assert std.bytes.eq(page.kvs[0].key.view_of(), b"p/00000000-0000-0000-0000-000000000003")
+    assert std.bytes.eq(page.kvs[1].key.view_of(), b"p/00000000-0000-0000-0000-000000000004")
+}
+
+test "etcd pagination keeps its cursor on exhaustion but discards a compacted snapshot" {
+    let cursor: PageCursor = .Before("00000000-0000-0000-0000-000000000005")
+    let scan = PageScan { bounds: page_bounds("p/", cursor), limit: 3 }
+    scan.recover("p/", cursor, .Values, etcd_err(false, 8, "received message exceeds limit"))?
+    let page = etcd.pb.RangeResponse {
+        header: etcd.pb.ResponseHeader { revision: 42 },
+        kvs: [range_item("p/00000000-0000-0000-0000-000000000004", 41)],
+        count: 2,
+        more: true,
+    }
+    assert !scan.append(move page)?
+    let single = try {
+        scan.recover("p/", cursor, .Values, etcd_err(false, 8, "received message exceeds limit"))?
+        false
+    } catch {
+        err => err.grpc_code == 8 && !err.unavailable,
+    }
+    assert single
+    assert scan.header.revision == 42
+    assert std.bytes.eq(scan.bounds.start.view_of(), b"p/00000000-0000-0000-0000-000000000004\x00")
+    scan.recover("p/", cursor, .Values, etcd_err(false, 11, "etcdserver: mvcc: required revision has been compacted"))?
+    let latest = etcd.pb.RangeResponse {
+        header: etcd.pb.ResponseHeader { revision: 49 },
+        kvs: [range_item("p/00000000-0000-0000-0000-000000000004", 48)],
+        count: 1,
+    }
+    assert scan.append(move latest)?
+    let result = PageScan.finish(move scan)
+    assert result.header.revision == 49 && result.count == 1 && !result.more
+    assert result.kvs.len() == 1 && result.kvs[0].mod_revision == 48
+}
+
+test "etcd refused stream differs from an ambiguous or permanently rejected mutation" {
+    let refused = h2_reset_err(7u32, .Indeterminate)
+    assert refused.unavailable && !refused.ambiguous
+    let protocol = h2_reset_err(1u32, .Indeterminate)
+    assert !protocol.unavailable && protocol.ambiguous
+    let rejected = grpc_rejection(grpc.Status.permission_denied("denied"), .Indeterminate)
+    assert !rejected.unavailable && !rejected.ambiguous
+    let limit = grpc_rejection(grpc.Status.resource_exhausted("too large"), .Indeterminate)
+    assert !limit.unavailable && limit.ambiguous
+}
+
+test "etcd gRPC rejects duplicate status and unsupported HTTP before accepting a reply" {
+    let lim = grpc.EnvelopeLimits.default()
+    let call = grpc.CallState.new(1u32, 10u64, .Identity, lim, 1u64, lim.max_recv_message_bytes)
+    let headers: Vec<http.H2Field> = [
+        http.H2Field { name: b":status", value: b"200" },
+        http.H2Field { name: b"content-type", value: b"application/grpc+proto" },
+    ]
+    initial_reply(mut call, headers)?
+    let duplicate: Vec<http.H2Field> = [
+        http.H2Field { name: b"grpc-status", value: b"0" },
+        http.H2Field { name: b"grpc-status", value: b"13" },
+    ]
+    let malformed = try {
+        finish_reply(mut call, duplicate)?
+        ""
+    } catch { err => err.message.clone() }
+    assert malformed == "duplicate grpc-status"
+
+    let upstream: Vec<http.H2Field> = [
+        http.H2Field { name: b":status", value: b"403" },
+        http.H2Field { name: b"content-type", value: b"application/grpc" },
+        http.H2Field { name: b"grpc-status", value: b"0" },
+    ]
+    let refused = try {
+        trailers_only_reply(mut call, upstream)?
+        ""
+    } catch {
+        err => if err.code is .PermissionDenied { err.message.clone() } else { "" },
+    }
+    assert refused == "missing grpc-status"
+}
+
+test "etcd gRPC gzip honors the decoded-message limit" {
+    let framed = grpc.frame_message(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .Gzip, grpc.EnvelopeLimits.default())?
+    let headers: Vec<http.H2Field> = [
+        http.H2Field { name: b":status", value: b"200" },
+        http.H2Field { name: b"content-type", value: b"application/grpc" },
+        http.H2Field { name: b"grpc-encoding", value: b"gzip" },
+    ]
+    let lim = grpc.EnvelopeLimits { max_recv_message_bytes: 16u64 }
+    let call = grpc.CallState.new(1u32, 10u64, .Identity, lim, 1u64, lim.max_recv_message_bytes)
+    initial_reply(mut call, headers)?
+    let too_large = try {
+        call.feed_data(framed.view_of())?
+        false
+    } catch {
+        err => err.code is .ResourceExhausted,
+    }
+    assert too_large
+}

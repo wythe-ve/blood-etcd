@@ -1,0 +1,72 @@
+namespace etcd.pb
+
+test "prefix_end computes etcd prefix bounds" {
+    let a = prefix_end(str_bytes("/demo/v1/").view_of())
+    let s = bytes_to_str(a.view_of())?
+    assert s == "/demo/v10"
+    let b = prefix_end([0x61u8, 0xffu8])
+    assert b.len() == 1
+    assert b[0] == 0x62u8
+    let c = prefix_end([0xffu8, 0xffu8])
+    assert c.len() == 1
+    assert c[0] == 0u8
+}
+
+test "etcd Compare encodes present oneof defaults" {
+    let key = str_bytes("k")
+    let checks: Vec<Compare> = [
+        Compare { key: key.clone(), target: .Version(0) },
+        Compare { key: key.clone(), target: .ModRevision(0) },
+        Compare { key: key.clone(), target: .Value([]) },
+    ]
+    // Compare.version (4), mod_revision (6), and value (7) must be present even
+    // at the default value, unlike non-oneof scalar protobuf fields.
+    let req = encode_txn_request(checks.view_of(), [])
+    assert std.bytes.eq(req.view_of(), [
+        10u8, 5u8, 26u8, 1u8, 107u8, 32u8, 0u8,
+        10u8, 7u8, 16u8, 2u8, 26u8, 1u8, 107u8, 48u8, 0u8,
+        10u8, 7u8, 16u8, 3u8, 26u8, 1u8, 107u8, 58u8, 0u8,
+    ])
+}
+
+test "etcd range request carries page size, snapshot revision and count-only probes" {
+    let req = encode_range_page(b"m", b"z", 4, 42, .Values)
+    assert std.bytes.eq(req.view_of(), [10u8, 1u8, 109u8, 18u8, 1u8, 122u8, 24u8, 4u8, 32u8, 42u8])
+    let count = encode_range_page(b"m", b"z", 0, 42, .CountOnly)
+    assert std.bytes.eq(count.view_of(), [10u8, 1u8, 109u8, 18u8, 1u8, 122u8, 32u8, 42u8, 72u8, 1u8])
+}
+
+test "read transactions inherit omitted range headers but reject conflicting snapshots" {
+    let ops: Vec<TxnOp> = [.Range { key: b"k" }]
+    // Txn header: cluster 7 at revision 42. One successful Range with no rows.
+    let omitted = decode_txn_response(b"\x0a\x04\x08\x07\x18\x2a\x10\x01\x1a\x02\x0a\x00", ops.view_of())?
+    let header = omitted.range_results[0].header
+    assert header.cluster_id == 7 && header.revision == 42
+    for nested in [b"\x08\x08", b"\x18\x29"] {
+        let reply: Vec<u8> = b"\x0a\x04\x08\x07\x18\x2a\x10\x01\x1a\x06\x0a\x04\x0a\x02"
+        reply.push_bytes(nested)
+        assert (try decode_txn_response(reply.view_of(), ops.view_of())) is .Err(e)
+            && e.message == "etcd range header disagrees with transaction snapshot"
+    }
+}
+
+test "etcd txn rejects missing committed revision and mismatched response oneof" {
+    let ops: Vec<TxnOp> = [.Put { key: str_bytes("k"), value: [] }]
+    let missing = try {
+        let _ = decode_txn_response([16u8, 1u8], ops.view_of())?
+        ""
+    } catch { err => err.message.clone() }
+    assert missing == "etcd transaction reply missing a positive revision"
+
+    // Header at revision 42, succeeded=true, but response_range rather than response_put.
+    let wrong = try {
+        let _ = decode_txn_response([10u8, 2u8, 24u8, 42u8, 16u8, 1u8, 26u8, 2u8, 10u8, 0u8], ops.view_of())?
+        ""
+    } catch { err => err.message.clone() }
+    assert wrong == "invalid etcd transaction response operation"
+
+    // A comparison rejection legitimately omits succeeded=false and has no op results.
+    let rejected = decode_txn_response([10u8, 2u8, 24u8, 42u8], ops.view_of())?
+    assert !rejected.succeeded
+    assert rejected.header.revision == 42
+}

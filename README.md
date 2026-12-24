@@ -1,73 +1,80 @@
 <p align="center"><img src="logo.svg" width="112" alt="A ruby drop built from three stacked revisions"></p>
 <h1 align="center">blood-etcd</h1>
 <p align="center">An etcd v3 key-value client for <a href="https://github.com/anomalyco/blood">Blood</a>.</p>
+<p align="center"><a href="https://github.com/wythe-ve/blood-etcd/actions/workflows/ci.yml"><img src="https://github.com/wythe-ve/blood-etcd/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a> <a href="https://github.com/wythe-ve/blood-etcd/releases/latest"><img src="https://img.shields.io/github/v/release/wythe-ve/blood-etcd?color=c31a50" alt="Latest release"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-555" alt="MIT license"></a></p>
 
-Run the same transactions against a live cluster or an in-memory store. Read a prefix at one revision, compare keys before writing, or capture a snapshot to rehearse changes without touching the source.
-
-## Install
-
-Use **Blood 0.0.21** on Linux with Clang and OpenSSL development headers (`libssl-dev` on Debian). Add the dependency and grants below to `package.blood`, then run `blood pkg lock`. In a workspace, put the grants in `workspace.blood`.
-
-<details>
-<summary>Complete example manifest for v0.1.0</summary>
-
-```blood
-Package {
-    name: "example"
-    toolchain: "0.0.21"
-    deps: [
-        Dep { name: "etcd", source: .Git { url: "https://github.com/wythe-ve/blood-etcd.git", tag: "v0.1.0" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-    ]
-    grants: [
-        Grant { via: ["etcd", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["etcd", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["etcd", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["etcd", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["etcd", "http", "tls.io"], caps: [.Fs, .Net] }
-    ]
-}
-```
-
-</details>
-
-## Create a key only if it’s absent
-
-Save as `example_tests.blood` and run `blood test`. No server or certificates required.
+Write a transaction once. Run it against etcd over mutual TLS, test it in memory, or rehearse it on an isolated snapshot of real keys.
 
 ```blood
 namespace example
 
-test "one transaction creates a key only once" {
+test "a stale writer cannot overwrite a newer value" {
     provide { etcd.Etcd.Memory } {
-        let key = std.bytes.of_str("demo/key")
-        let checks = [etcd.pb.Compare { key: key.clone(), target: .Version(0) }]
-        let writes = [etcd.pb.TxnOp.Put { key, value: std.bytes.of_str("hello") }]
-        assert etcd.EtcdWrite.txn(checks, writes)?.succeeded
-        assert !etcd.EtcdWrite.txn(checks, writes)?.succeeded
-        let row = etcd.EtcdRead.get("demo/key")?
-        assert etcd.pb.bytes_to_str(row.kvs[0].value.view_of())? == "hello"
+        let first = etcd.create("color", b"red")?
+        let rev = first.header.revision
+        assert etcd.replace("color", rev, b"blue")?.succeeded
+        assert !etcd.replace("color", rev, b"green")?.succeeded
+        let .Some(row) = etcd.get("color")? else { assert false; return }
+        assert std.bytes.eq(row.value.view_of(), b"blue")
     }
 }
 ```
 
-A version of zero means the key is absent. The second transaction returns `succeeded: false` rather than overwriting the value.
+## Try it
 
-To check a live endpoint, use the TLS provider and verify that the server identifies its cluster:
+Use Linux with [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21), Clang 16+ and OpenSSL development headers (`libssl-dev` on Debian). No server or certificates needed for the in-memory examples.
 
-```blood
-test "connect to etcd" {
-    provide { std.sys.Clock.Live, etcd.tls.TlsSys, etcd.Etcd.Live } {
-        etcd.EtcdLiveCtrl.configure("https://127.0.0.1:2379", etcd.TlsConfig {})
-        etcd.EtcdLiveCtrl.connect_now()?
-        assert etcd.EtcdLiveCtrl.cluster_id() is .Some(_)
-    }
-}
+```sh
+git clone --branch v0.2.0 https://github.com/wythe-ve/blood-etcd.git
+cd blood-etcd/examples
+blood pkg lock
+blood run
+blood test
 ```
 
-The defaults read `ca.crt`, `client.crt` and `client.key` from the working directory. If a write returns `EtcdError.ambiguous`, it may have committed. Check the stored state before retrying.
+**Adding it to your project?** Copy `deps` and `grants` from the [example manifest](examples/package.blood) into `package.blood`, then run `blood pkg lock`. In a workspace, put the grants in `workspace.blood`. The package and namespace are both `etcd`.
+
+## Connect to etcd
+
+From `examples/`, pass an HTTPS endpoint, a key and a directory containing `ca.crt`, `client.crt` and an unencrypted `client.key` in PEM format. The [live example](examples/main.blood) only reads the key and prints its revision and size, never its value.
+
+```sh
+blood run -- https://127.0.0.1:2379 demo/color /path/to/certs
+```
+
+`etcd.Etcd.Live` checks the server’s DNS or IP subject alternative name. Set `TlsConfig.expected_cluster_id` to require a known cluster; otherwise the first connection pins the cluster ID across reconnects. The default RPC timeout is 5 seconds.
+
+## Choose the operation
+
+| Goal | API |
+| --- | --- |
+| Distinguish a missing key from an empty value | `etcd.get(key)` returns `Option<KeyValue>` |
+| Write, create only if absent, or delete | `etcd.put`, `etcd.create`, `etcd.delete` |
+| Update only if the key hasn't changed | `etcd.replace(key, row.mod_revision, value)` |
+| Commit several changes atomically | `etcd.EtcdWrite.txn(checks, ops)` |
+| Page through a prefix | `etcd.EtcdRead.get_page(prefix, cursor, limit)` |
+| Read multiple ranges at one revision | `etcd.EtcdRead.snapshot(checks, reads)` |
+| Try changes without writing back | [`etcd.capture` and `etcd.Rehearsal.load`](examples/example_tests.blood) |
+
+A failed comparison returns `succeeded: false` and applies nothing. If `EtcdError.ambiguous` is true, the server **may have committed**. Read back the relevant state before retrying.
+
+Each page uses one revision across its internal requests. Separate page calls can see newer writes. Cursors take a suffix relative to the prefix: `.First`, `.After("a")` or `.Before("z")`.
+
+**Scope:** one endpoint, UTF-8 keys and binary values. Transactions contain either reads or mutations. The memory provider models KV behavior, not Raft. No watches, leases, endpoint discovery or automatic failover.
 
 ## Why C?
 
-`blood-etcd` requires mutual TLS: the client verifies the server **and presents its own certificate**. [Blood 0.0.21’s TLS library](https://github.com/anomalyco/blood/blob/v0.0.21/pkg/tls/README.md) verifies server certificates but doesn’t support client certificate authentication. Its authors also describe it as unaudited and advise against production use.
+Mutual TLS requires the client to present its own certificate. [Blood 0.0.21’s TLS library](https://github.com/anomalyco/blood/blob/v0.0.21/pkg/tls/README.md) can verify the server but cannot authenticate the client with a certificate. Its authors also describe it as unaudited and advise against production use.
 
-The [C transport](c/etcd_tls.c) uses OpenSSL for mutual TLS and HTTP/2 negotiation via ALPN over Linux sockets. Blood implements the etcd protocol, transactions and [in-memory backend](src/memory.blood).
+The [C transport](c/etcd_tls.c) uses Linux sockets and OpenSSL for mutual TLS and HTTP/2 negotiation via ALPN. Blood implements the etcd protocol, transactions and [memory backend](src/memory.blood).
+
+## Verify
+
+From the repository root, run `blood check`, `blood lint src/` and `blood test`. With Python 3.11+, OpenSSL, `etcd` and `etcdctl` on `PATH`, run the [TLS peer tests](c/tls_peer.py) and a disposable loopback cluster:
+
+```sh
+python3 -B c/tls_peer.py
+python3 -B integration/live.py
+```
+
+[MIT license](LICENSE) · [Report an issue](https://github.com/wythe-ve/blood-etcd/issues)

@@ -84,17 +84,3 @@ pub fn connect_mtls(
         TlsConn { handle }
     }
 }
-
-test "native mTLS setup preserves a null connection's rejection without touching the network" {
-    provide { TlsSys } {
-        for (host, expected) in [("*.etcd.test", -1i64), ("127.0.0.1", -4i64)] {
-            let code = try {
-                let conn = connect_mtls(host, 2379, "/dev/null", "/dev/null", "/dev/null", 200)?
-                TlsConn.abort(move conn)
-                0i64
-            } catch { err => err.code }
-            assert code == expected
-        }
-    }
-}
-

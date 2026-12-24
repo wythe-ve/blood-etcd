@@ -1,0 +1,40 @@
+namespace example
+
+// The reader can use either provider. It cannot write, and never prints secrets.
+fn describe(key: str) -> str needs { etcd.EtcdRead } fails { etcd.EtcdError } {
+    let .Some(row) = etcd.get(key)? else { return "Key not found" }
+    "Revision ${row.mod_revision}, ${row.value.len()} bytes"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let args = std.os.args()
+    try {
+        if args.is_empty() {
+            provide { etcd.Etcd.Memory } {
+                let created = etcd.create("demo/color", b"red")?
+                let rev = created.header.revision
+                let saved = etcd.replace("demo/color", rev, b"blue")?
+                let stale = etcd.replace("demo/color", rev, b"green")?
+                let info = describe("demo/color")?
+                std.sys.Stdio.write_out("Updated: ${saved.succeeded}, stale update accepted: ${stale.succeeded}\n${info}\n")?
+            }
+        } else if args.len() == 3 {
+            std.sys.Process.ignore_sigpipe()
+            provide { etcd.tls.TlsSys, etcd.Etcd.Live } {
+                let dir = args[2]
+                etcd.EtcdLiveCtrl.configure(args[0], etcd.TlsConfig {
+                    ca_path: "${dir}/ca.crt", cert_path: "${dir}/client.crt", key_path: "${dir}/client.key",
+                })
+                let info = describe(args[1])?
+                std.sys.Stdio.write_out("${info}\n")?
+            }
+        } else {
+            std.sys.Stdio.eprintln("usage: blood run [-- HTTPS_ENDPOINT KEY CERT_DIRECTORY]")
+            return 2u8
+        }
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+        e => { std.sys.Stdio.eprintln("etcd: ${e.message}"); 1u8 },
+    }
+}

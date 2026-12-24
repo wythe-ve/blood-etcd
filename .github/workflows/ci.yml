@@ -1,0 +1,59 @@
+name: CI
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - etcd: v3.5.37
+            sha256: 0efac60d0d5546b1745a52856fd7d3317b1485a2b5f4abbed0f45a2d39cd8974
+          - etcd: v3.6.18
+            sha256: 3482439e0971c6f538b477356fc86825c3a792d2a8d5e67b15550b552e35f3cb
+          - etcd: v3.7.5
+            sha256: c94423a71b2fd7ce4f291968ae7d7bc76194ee16b99d2d8a83001f25f64712b4
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Blood and etcd
+        env:
+          ETCD_VERSION: ${{ matrix.etcd }}
+          ETCD_SHA256: ${{ matrix.sha256 }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/37743b769c9addf5c6ed0357caede6d6e8979992/tools/install/install.sh -o install.sh
+          sh install.sh --version 0.0.21
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          archive="etcd-$ETCD_VERSION-linux-amd64"
+          curl -fsSL "https://github.com/etcd-io/etcd/releases/download/$ETCD_VERSION/$archive.tar.gz" -o etcd.tar.gz
+          echo "$ETCD_SHA256  etcd.tar.gz" | sha256sum --check
+          tar -xzf etcd.tar.gz "$archive/etcd" "$archive/etcdctl"
+          echo "$PWD/$archive" >> "$GITHUB_PATH"
+      - name: Check library and TLS interoperability
+        if: matrix.etcd == 'v3.5.37'
+        run: |
+          blood pkg fetch
+          blood check
+          blood lint src/
+          blood test
+          python3 -B c/tls_peer.py
+      - name: Exercise live mutual TLS and KV transactions
+        run: python3 -B integration/live.py
+      - name: Install as a Git dependency and run the examples
+        if: matrix.etcd == 'v3.5.37' && github.event_name == 'push'
+        working-directory: examples
+        run: |
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            sed -i -E "s/tag: \"v[0-9.]+\"/rev: \"$GITHUB_SHA\"/" package.blood
+          fi
+          blood pkg lock
+          blood run
+          blood test

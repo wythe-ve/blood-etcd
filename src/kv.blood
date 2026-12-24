@@ -1,0 +1,40 @@
+namespace etcd
+
+/// Reads an exact key. An empty value is still present.
+pub fn get(key: str) -> Option<etcd.pb.KeyValue> needs { EtcdRead } fails { EtcdError } {
+    let range = EtcdRead.get(key)?
+    for kv in move range.kvs { return .Some(move kv) }
+    .None
+}
+
+priv fn put_op(key: [u8], value: [u8]) -> etcd.pb.TxnOp {
+    .Put { key: key.to_vec(), value: value.to_vec() }
+}
+
+priv fn put_if(key: [u8], value: [u8], move target: etcd.pb.CompareTarget) -> etcd.pb.TxnResponse
+    needs { EtcdWrite } fails { EtcdError } {
+    let check = etcd.pb.Compare { key: key.to_vec(), target: move target }
+    EtcdWrite.txn([move check], [put_op(key, value)])?
+}
+
+/// Writes a value unconditionally, creating the key if absent.
+pub fn put(key: str, value: [u8]) -> etcd.pb.TxnResponse needs { EtcdWrite } fails { EtcdError } {
+    EtcdWrite.txn([], [put_op(key, value)])?
+}
+
+/// Writes only if the key is absent; an existing key returns `succeeded: false`.
+pub fn create(key: str, value: [u8]) -> etcd.pb.TxnResponse needs { EtcdWrite } fails { EtcdError } {
+    put_if(key, value, .Version(0))?
+}
+
+/// Writes only at the given positive modification revision; a mismatch returns `succeeded: false`.
+pub fn replace(key: str, revision: i64, value: [u8]) -> etcd.pb.TxnResponse needs { EtcdWrite } fails { EtcdError } {
+    if revision <= 0 { fail etcd_err(false, 3, "expected a positive etcd modification revision") }
+    put_if(key, value, .ModRevision(revision))?
+}
+
+/// Deletes an exact key. An absent key is a successful no-op.
+pub fn delete(key: str) -> etcd.pb.TxnResponse needs { EtcdWrite } fails { EtcdError } {
+    let bytes: [u8] = key
+    EtcdWrite.txn([], [.Delete { key: bytes.to_vec() }])?
+}

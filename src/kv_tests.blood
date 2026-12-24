@@ -1,0 +1,81 @@
+namespace etcd
+
+test "etcd.replace rejects a stale writer after another writer wins" {
+    provide { Etcd.Memory } {
+        let key = "/kv/race"
+        let _ = etcd.put(key, b"initial")?
+        let .Some(observed) = etcd.get(key)? else { assert false; return }
+        // The comparison is against the key's modification revision, not the store's.
+        let _ = etcd.put("/kv/unrelated", b"change")?
+        let winner = etcd.replace(key, observed.mod_revision, b"winner")?
+        assert winner.succeeded
+        let stale = etcd.replace(key, observed.mod_revision, b"stale")?
+        assert !stale.succeeded && stale.header.revision == winner.header.revision
+        let .Some(actual) = etcd.get(key)? else { assert false; return }
+        assert actual.mod_revision == winner.header.revision
+        assert std.bytes.eq(actual.value.view_of(), b"winner")
+    }
+}
+
+test "etcd.create leaves an existing key unchanged" {
+    provide { Etcd.Memory } {
+        let key = "/kv/create"
+        let first = etcd.create(key, b"first")?
+        assert first.succeeded
+        let conflict = etcd.create(key, b"second")?
+        assert !conflict.succeeded && conflict.header.revision == first.header.revision
+        let .Some(actual) = etcd.get(key)? else { assert false; return }
+        assert actual.mod_revision == first.header.revision
+        assert std.bytes.eq(actual.value.view_of(), b"first")
+    }
+}
+
+test "etcd.get preserves binary bytes and distinguishes empty values from absence" {
+    provide { Etcd.Memory } {
+        let key = "/kv/binary"
+        let binary: [u8; 4] = [0u8, 255u8, 128u8, 0u8]
+        assert etcd.get(key)? is .None
+        let written = etcd.put(key, binary)?
+        let .Some(actual) = etcd.get(key)? else { assert false; return }
+        assert std.bytes.eq(actual.key.view_of(), b"/kv/binary")
+        assert std.bytes.eq(actual.value.view_of(), binary)
+        assert actual.mod_revision == written.header.revision
+        let emptied = etcd.put(key, b"")?
+        let .Some(empty) = etcd.get(key)? else { assert false; return }
+        assert empty.value.is_empty() && empty.mod_revision == emptied.header.revision
+    }
+}
+
+test "etcd.replace rejects nonpositive revisions without committing" {
+    provide { Etcd.Memory } {
+        let key = "/kv/invalid"
+        let before = Rehearsal.revision()
+        for revision in [0i64, -1i64] {
+            let rejected = try {
+                let _ = etcd.replace(key, revision, b"unexpected")?
+                false
+            } catch {
+                err => err.grpc_code == 3 && !err.ambiguous && !err.unavailable,
+            }
+            assert rejected
+        }
+        assert Rehearsal.revision() == before
+        assert etcd.get(key)? is .None
+    }
+}
+
+test "etcd.delete removes only the exact key and does nothing when it is absent" {
+    provide { Etcd.Memory } {
+        let key = "/kv/delete"
+        let neighbor = "/kv/delete/neighbor"
+        let _ = etcd.put(key, b"remove")?
+        let before = etcd.put(neighbor, b"keep")?
+        let removed = etcd.delete(key)?
+        assert removed.succeeded && removed.header.revision > before.header.revision
+        assert etcd.get(key)? is .None
+        let .Some(kept) = etcd.get(neighbor)? else { assert false; return }
+        assert std.bytes.eq(kept.value.view_of(), b"keep")
+        let absent = etcd.delete(key)?
+        assert absent.succeeded && absent.header.revision == removed.header.revision
+    }
+}

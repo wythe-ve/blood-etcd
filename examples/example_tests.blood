@@ -1,0 +1,36 @@
+namespace example
+
+test "a stale writer cannot overwrite a newer value" {
+    provide { etcd.Etcd.Memory } {
+        let first = etcd.create("color", b"red")?
+        let rev = first.header.revision
+        assert etcd.replace("color", rev, b"blue")?.succeeded
+        assert !etcd.replace("color", rev, b"green")?.succeeded
+        let .Some(row) = etcd.get("color")? else { assert false; return }
+        assert std.bytes.eq(row.value.view_of(), b"blue")
+    }
+}
+
+test "rehearse an atomic change without writing to the source" {
+    provide { etcd.Etcd.Memory } {
+        let saved = etcd.put("jobs/active", b"build")?
+        let reads = etcd.ReadBatch.new(1)
+        reads.prefix("jobs/", 10)
+        let .Some(image) = etcd.capture([], move reads)? else { assert false; return }
+
+        provide { etcd.Etcd.Memory } {
+            etcd.Rehearsal.load(move image)
+            let check = etcd.pb.Compare { key: b"jobs/active", target: .ModRevision(saved.header.revision) }
+            let changes: Vec<etcd.pb.TxnOp> = [
+                .Delete { key: b"jobs/active" },
+                .Put { key: b"jobs/done", value: b"build" },
+            ]
+            assert etcd.EtcdWrite.txn([check], changes.view_of())?.succeeded
+            assert etcd.get("jobs/active")? is .None
+            assert etcd.get("jobs/done")? is .Some(_)
+            assert (try etcd.get("other/key")) is .Err(_)
+        }
+        assert etcd.get("jobs/active")? is .Some(_)
+        assert etcd.get("jobs/done")? is .None
+    }
+}

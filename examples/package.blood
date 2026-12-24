@@ -1,0 +1,20 @@
+Package {
+    name: "example"
+    toolchain: "0.0.21"
+    entry: "example.main"
+    deps: [
+        Dep {
+            name: "etcd"
+            source: .Git { url: "https://github.com/wythe-ve/blood-etcd.git", tag: "v0.2.0" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+            allow_ffi: true
+        }
+    ]
+    grants: [
+        Grant { via: ["etcd", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["etcd", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["etcd", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["etcd", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["etcd", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

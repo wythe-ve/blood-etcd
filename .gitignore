@@ -1,2 +1,7 @@
 /.blood/
+/examples/.blood/
+/examples/package.lock
+*.key
+*.pem
+*.crt
 __pycache__/
