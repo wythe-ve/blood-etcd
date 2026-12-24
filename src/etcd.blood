@@ -114,6 +114,10 @@ pub struct TlsConfig {
     pub cert_path: str = "client.crt",
     pub key_path: str = "client.key",
     pub timeout_ms: i64 = 5000,
+    /// Extra attempts for unavailable read RPCs, sharing the original deadline.
+    pub read_retries: u64 = 1,
+    pub max_send_message_bytes: u64 = 4_194_304,
+    pub max_recv_message_bytes: u64 = 4_194_304,
     pub expected_cluster_id: Option<ClusterId> = .None,
 }
 
@@ -121,6 +125,7 @@ pub struct TlsConfig {
 linear struct EtcdConn {
     priv endpoint: Endpoint,
     priv transport: etcd.tls.TlsConn,
+    priv limits: grpc.EnvelopeLimits,
     priv h2: http.H2Conn,
     priv rx: std.bytes.Bytes,
     priv cluster_id: Option<ClusterId>,
@@ -134,6 +139,10 @@ const RANGE_PATH: str = "/etcdserverpb.KV/Range"
 
 fn deadline_ms(tls: TlsConfig) -> i64 needs { std.sys.Clock } fails { EtcdError } {
     if tls.timeout_ms <= 0 { fail etcd_err(false, 3, "invalid etcd timeout") }
+    if tls.max_send_message_bytes == 0 || tls.max_recv_message_bytes == 0
+        || tls.max_send_message_bytes > 0xffff_ffff || tls.max_recv_message_bytes > 0xffff_ffff {
+        fail etcd_err(false, 3, "invalid gRPC message size limit")
+    }
     clock_ms().saturating_add(tls.timeout_ms)
 }
 
@@ -175,10 +184,17 @@ fn connect_at(endpoint_url: str, tls: TlsConfig, expected_cluster: Option<Cluste
     let out = std.bytes.Bytes.with_capacity(256)
     let h2_cfg = http.H2Config.streaming()
     h2_cfg.max_streams = 1
+    // The HTTP/2 send queue also holds the five-byte gRPC envelope.
+    h2_cfg.max_send_body = tls.max_send_message_bytes + 5
+    h2_cfg.max_send_buffered = h2_cfg.max_send_body
     let h2 = http.H2Conn.open(.Client, h2_cfg, mut out)
     let c = EtcdConn {
         endpoint: ep,
         transport: move transport,
+        limits: grpc.EnvelopeLimits {
+            max_send_message_bytes: tls.max_send_message_bytes,
+            max_recv_message_bytes: tls.max_recv_message_bytes,
+        },
         h2: h2,
         rx: std.bytes.Bytes.with_capacity(16384),
         cluster_id: expected_cluster,
@@ -274,7 +290,7 @@ fn EtcdConn.unary_at(mut c: EtcdConn, path: str, request_pb: [u8], deadline: i64
     if c.broken || c.draining {
         fail etcd_err(true, 14, "etcd connection is not reusable")
     }
-    let lim = grpc.EnvelopeLimits.default()
+    let lim = c.limits
     let framed = try {
         grpc.frame_message(request_pb, .Identity, lim)?
     } catch {
@@ -390,9 +406,9 @@ fn EtcdConn.receive_reply(mut c: EtcdConn, stream_id: u32, mut out: std.bytes.By
     }
 }
 
-fn decode_range(raw: [u8]) -> etcd.pb.RangeResponse fails { EtcdError } {
+fn decode_range(raw: [u8], max_bytes: u64) -> etcd.pb.RangeResponse fails { EtcdError } {
     try {
-        etcd.pb.decode_range_response(raw)?
+        etcd.pb.decode_range_response(raw, max_bytes)?
     } catch {
         err => fail etcd_err(false, if err.resource_exhausted { 8 } else { 13 }, err.message),
     }
@@ -434,7 +450,7 @@ fn check_range(page: etcd.pb.RangeResponse, start: [u8], end: [u8], limit: i64, 
 fn EtcdConn.range_at(mut c: EtcdConn, start: [u8], end: [u8], limit: i64, rev: i64, mode: etcd.pb.RangeMode, deadline: i64) -> etcd.pb.RangeResponse needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
     let req = etcd.pb.encode_range_page(start, end, limit, rev, mode)
     let raw = c.unary_at(RANGE_PATH, req.view_of(), deadline, .ReadOnly)?
-    let page = decode_range(raw.view_of())?
+    let page = decode_range(raw.view_of(), c.limits.max_recv_message_bytes)?
     c.verify_cluster(page.header, .Known)?
     page
 }
@@ -444,7 +460,7 @@ fn EtcdConn.txn_at(mut c: EtcdConn, checks: [etcd.pb.Compare], ops: [etcd.pb.Txn
     let raw = c.unary_at("/etcdserverpb.KV/Txn", req.view_of(), deadline, mode)?
     let outcome = mode.after_submission()
     let result = try {
-        etcd.pb.decode_txn_response(raw.view_of(), ops)?
+        etcd.pb.decode_txn_response(raw.view_of(), ops, c.limits.max_recv_message_bytes)?
     } catch {
         err => fail from_status(grpc.Status.new(if err.resource_exhausted { .ResourceExhausted } else { .Internal }, err.message), outcome),
     }
@@ -616,19 +632,39 @@ fn LiveEtcdState.get_page(mut s: LiveEtcdState, prefix: str, cursor: PageCursor,
     }?
 }
 
+// Return or discard the connection before deciding whether to try again.
+// Never refresh the deadline, cluster pin or requested snapshot revision.
+fn LiveEtcdState.rpc<T>(mut s: LiveEtcdState, deadline: i64, mode: TxnMode,
+    call: |mut EtcdConn| -> Result<T, EtcdError> from { call })
+    -> Result<T, EtcdError> needs { etcd.tls.TlsSys, std.sys.Clock } {
+    let retries = if mode is .ReadOnly { s.tls.read_retries } else { 0u64 }
+    loop {
+        let result = try {
+            let _ = remaining_ms(deadline, .Known)?
+            let conn = s.checkout(deadline)?
+            let reply = call(mut conn)
+            s.checkin(move conn)
+            move reply
+        } catch { err => .Err(err) }
+        match move result {
+            .Ok(value) => return .Ok(move value),
+            .Err(err) => {
+                if retries == 0 || err.grpc_code != 14 || err.ambiguous { return .Err(move err) }
+                retries -= 1
+                s.close()
+            },
+        }
+    }
+}
+
 fn live_txn(st: Shared<Mutex<LiveEtcdState>>, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode)
     -> etcd.pb.TxnResponse needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
     let mode = validate_txn(checks, ops, allowed)?
     let res = Shared.with_mutex<LiveEtcdState, Result<etcd.pb.TxnResponse, EtcdError>>(st) { mut s =>
         let deadline = try { deadline_ms(s.tls)? } catch { err => return .Err(err) }
-        let conn = try { s.checkout(deadline)? } catch { err => return .Err(err) }
-        let r: Result<etcd.pb.TxnResponse, EtcdError> = try {
-            .Ok(conn.txn_at(checks, ops, deadline, mode)?)
-        } catch {
-            err => .Err(err),
+        s.rpc<etcd.pb.TxnResponse>(deadline, mode) { mut conn =>
+            try conn.txn_at(checks, ops, deadline, mode)
         }
-        s.checkin(move conn)
-        r
     }
     match move res {
         .Ok(v) => v,

@@ -217,6 +217,21 @@ test "etcd gRPC rejects duplicate status and unsupported HTTP before accepting a
     assert refused == "missing grpc-status"
 }
 
+test "invalid gRPC size limits reject the request before connecting" {
+    provide { std.sys.Clock.Live, etcd.tls.TlsSys, Etcd.Live } {
+        for invalid in [0u64, 4_294_967_296u64] {
+            for tls in [TlsConfig { max_send_message_bytes: invalid }, TlsConfig { max_recv_message_bytes: invalid }] {
+                EtcdLiveCtrl.configure("https://127.0.0.1:1", tls)
+                let rejected = try {
+                    let _ = etcd.put("key", b"value")?
+                    false
+                } catch { err => err.grpc_code == 3 && !err.ambiguous }
+                assert rejected
+            }
+        }
+    }
+}
+
 test "etcd gRPC gzip honors the decoded-message limit" {
     let framed = grpc.frame_message(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .Gzip, grpc.EnvelopeLimits.default())?
     let headers: Vec<http.H2Field> = [

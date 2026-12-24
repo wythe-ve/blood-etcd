@@ -95,17 +95,10 @@ fn PageScan.recover(mut scan: PageScan, prefix: str, cursor: PageCursor, phase: 
 }
 
 fn LiveEtcdState.range(mut s: LiveEtcdState, start: [u8], end: [u8], limit: i64, rev: i64, mode: etcd.pb.RangeMode, deadline: i64) -> etcd.pb.RangeResponse needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
-    let conn = s.checkout(deadline)?
-    let r: Result<etcd.pb.RangeResponse, EtcdError> = try {
-        .Ok(conn.range_at(start, end, limit, rev, mode, deadline)?)
-    } catch {
-        err => .Err(err),
+    let reply = s.rpc<etcd.pb.RangeResponse>(deadline, .ReadOnly) { mut conn =>
+        try conn.range_at(start, end, limit, rev, mode, deadline)
     }
-    s.checkin(move conn)
-    match move r {
-        .Ok(page) => page,
-        .Err(err) => fail err,
-    }
+    range_reply(move reply)?
 }
 
 fn range_reply(move reply: Result<etcd.pb.RangeResponse, EtcdError>) -> etcd.pb.RangeResponse fails { EtcdError } {

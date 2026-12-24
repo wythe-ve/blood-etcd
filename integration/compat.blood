@@ -1,0 +1,194 @@
+// Behavioral cases adapted from etcdv3/etcd-client tests/client.rs
+// and etcd-io/etcd tests/integration/clientv3/{kv,txn}_test.go.
+namespace etcd.compat
+
+fn eq(row: etcd.pb.KeyValue, key: str, value: str) -> bool {
+    std.bytes.eq(row.key.view_of(), key) && std.bytes.eq(row.value.view_of(), value)
+}
+
+fn range_metadata() -> bool needs { etcd.Etcd } fails { etcd.EtcdError } {
+    let base = etcd.EtcdRead.get("a")?.header.revision
+    for key in ["a", "b", "c", "c", "c", "foo", "foo/abc", "fop"] {
+        let _ = etcd.put(key, b"")?
+    }
+    let head = etcd.EtcdRead.get("a")?.header
+    let page = etcd.EtcdRead.get_page("", .First, 100)?.range
+    let h = page.header
+    if page.kvs.len() != 6 || page.more || page.count != 6 || head.revision != base + 8 || head.revision != h.revision || head.cluster_id != h.cluster_id || head.member_id != h.member_id || head.raft_term != h.raft_term { return false }
+    let keys = ["a", "b", "c", "foo", "foo/abc", "fop"]
+    let creates = [1i64, 2i64, 3i64, 6i64, 7i64, 8i64]
+    let mods = [1i64, 2i64, 5i64, 6i64, 7i64, 8i64]
+    for i in 0..page.kvs.len() {
+        let row = page.kvs[i]
+        if !eq(row, keys[i], "") || row.create_revision != base + creates[i] || row.mod_revision != base + mods[i] || row.version != (if i == 2 { 3 } else { 1 }) || row.lease != 0 { return false }
+    }
+    true
+}
+
+fn reads(which: str) -> bool needs { etcd.Etcd } fails { etcd.EtcdError } {
+    for value in ["10", "11", "20", "21"] { let _ = etcd.put("get${value}", value)? }
+    if which == "exact" {
+        let r = etcd.EtcdRead.get("get11")?
+        return r.count == 1 && !r.more && r.kvs.len() == 1 && eq(r.kvs[0], "get11", "11")
+    }
+    if which == "prefix" {
+        let r = etcd.EtcdRead.get_page("get1", .First, 10)?.range
+        return r.count == 2 && !r.more && r.kvs.len() == 2 && eq(r.kvs[0], "get10", "10") && eq(r.kvs[1], "get11", "11")
+    }
+    let r = etcd.EtcdRead.get_page("get", .After("10"), 2)?.range
+    r.more && r.kvs.len() == 2 && eq(r.kvs[0], "get11", "11") && eq(r.kvs[1], "get20", "20")
+}
+
+fn transactions(which: str) -> bool needs { etcd.Etcd } fails { etcd.EtcdError } {
+    if which == "txn" {
+        let _ = etcd.put("txn01", b"01")?
+        let cond = [etcd.pb.Compare { key: b"txn01", target: .Value(b"01") }]
+        let op = [etcd.pb.TxnOp.Put { key: b"txn01", value: b"02" }]
+        let first = etcd.EtcdWrite.txn(cond, op)?
+        let .Some(row) = etcd.get("txn01")? else { return false }
+        if !first.succeeded || !eq(row, "txn01", "02") { return false }
+        let second = etcd.EtcdWrite.txn(cond, op)?
+        let .Some(actual) = etcd.get("txn01")? else { return false }
+        return !second.succeeded && eq(actual, "txn01", "02") && actual.version == 2 && actual.mod_revision == row.mod_revision
+    }
+    if which == "success" {
+        let t = etcd.EtcdWrite.txn([], [.Put { key: b"gokey", value: b"bar" }])?
+        let .Some(row) = etcd.get("gokey")? else { return false }
+        return t.succeeded && eq(row, "gokey", "bar")
+    }
+    let ops: Vec<etcd.pb.TxnOp> = []
+    let n: u64 = if which == "duplicate" { 2 } else if which == "ops138" { 138 } else { 128 }
+    for i in 0..n {
+        let key = if which == "duplicate" { "dupkey" } else { "${which}/${i}" }
+        ops.push(.Put { key: std.bytes.of_str(key), value: std.bytes.of_str("bar${i}") })
+    }
+    try {
+        let r = etcd.EtcdWrite.txn([], ops.view_of())?
+        which == "ops128" && r.succeeded && etcd.EtcdRead.get_page("ops128/", .First, 128)?.range.count == 128
+    } catch { e => {
+        let key = if which == "duplicate" { "dupkey" } else { "ops138/0" }
+        which != "ops128" && e.grpc_code == 3 && !e.ambiguous && etcd.get(key)? is .None
+    } }
+}
+
+fn message_sizes(which: str) -> bool needs { etcd.Etcd, std.sys.Stdio } fails { etcd.EtcdError } {
+    if which == "default_recv" {
+        return try { let _ = etcd.get("large")?; false } catch { e => e.grpc_code == 8 && !e.ambiguous }
+    }
+    let n: u64 = match which {
+        "small_limit" => 1024,
+        "over" => 1572964,
+        "headroom" => 1572608,
+        "quota1" | "quota2" => 1200000,
+        "large" | "default_send" => 5242880,
+        _ => 131072,
+    }
+    let value = std.text.repeat("a", n)
+    let reject = which == "over" || which == "small_limit" || which == "default_send" || which == "quota2"
+    let accepted = try { etcd.put(which, value)?.succeeded } catch { e => {
+        std.sys.Stdio.eprintln("put ${which}: ${e.grpc_code} ${e.message} ambiguous=${e.ambiguous}")
+        let code_ok = if which == "quota2" || which == "default_send" { e.grpc_code == 8 } else { e.grpc_code == 3 || e.grpc_code == 8 }
+        // A quota error may follow submission. Resolve it by reading back.
+        return reject && code_ok && (which == "quota2" || !e.ambiguous) && !e.unavailable && etcd.get(which)? is .None
+    } }
+    if reject || !accepted { return false }
+    let .Some(row) = etcd.get(which)? else { return false }
+    eq(row, which, value)
+}
+
+fn faults(which: str) -> bool needs { etcd.Etcd, std.sys.Stdio } fails { etcd.EtcdError, std.sys.IoError } {
+    let _ = etcd.put("before", b"1")?
+    std.sys.Stdio.write_out("armed\n")?
+    let _ = std.sys.Stdio.read_all_bytes(10)?
+    if which == "retry" {
+        let .Some(row) = etcd.get("before")? else { return false }
+        return eq(row, "before", "1")
+    }
+    if which == "snapshot_retry" {
+        let reads = etcd.ReadBatch.new(2)
+        reads.key("before")
+        reads.key("snapshot-missing")
+        let reply = etcd.EtcdRead.snapshot([], reads)?
+        if !reply.succeeded || reply.range_results.len() != 2 { return false }
+        let present = reply.range_results[0]
+        let absent = reply.range_results[1]
+        present.header.revision == reply.header.revision && absent.header.revision == reply.header.revision
+            && present.kvs.len() == 1 && eq(present.kvs[0], "before", "1") && absent.kvs.is_empty()
+    } else if which == "bounded" || which == "timeout" || which == "no_retry" {
+        return try { let _ = etcd.get("before")?; false } catch { e =>
+            !e.ambiguous && (if which == "timeout" { e.grpc_code == 4 } else { e.unavailable })
+        }
+    } else {
+        try { let _ = etcd.put(which, b"attempt")?; false } catch { e => {
+            if which == "offline" { return e.unavailable }
+            let .Some(row) = etcd.get(which)? else { return false }
+            e.ambiguous && row.version == 1 && eq(row, which, "attempt")
+        } }
+    }
+}
+
+fn exercise(which: str) -> bool needs { etcd.Etcd, std.sys.Stdio } fails { etcd.EtcdError, std.sys.IoError } {
+    match which {
+        "range" => range_metadata()?,
+        "exact" | "prefix" | "limited" => reads(which)?,
+        "txn" | "success" | "duplicate" | "ops128" | "ops138" => transactions(which)?,
+        "small_limit" | "over" | "headroom" | "medium" | "quota1" | "quota2" | "large" | "default_recv" | "default_send" => message_sizes(which)?,
+        "lost" | "retry" | "snapshot_retry" | "offline" | "bounded" | "timeout" | "no_retry" => faults(which)?,
+        "overwrite" => {
+            for value in ["123", "456", "789"] {
+                let _ = etcd.put("put", value)?
+                let .Some(row) = etcd.get("put")? else { return false }
+                if !eq(row, "put", value) { return false }
+            }
+            true
+        },
+        "missing" => {
+            let r = etcd.EtcdRead.get("not-found")?
+            r.count == 0 && !r.more && r.kvs.is_empty()
+        },
+        "delete" => {
+            for value in ["10", "11", "20", "21", "31", "32"] { let _ = etcd.put("del${value}", value)? }
+            let d = etcd.delete("del11")?
+            let r = etcd.EtcdRead.get("del11")?
+            d.succeeded && r.count == 0 && r.kvs.is_empty() && etcd.EtcdRead.get_page("del", .First, 6)?.range.count == 5
+        },
+        "empty" => try { let _ = etcd.put("", b"bar")?; false } catch { e => e.grpc_code == 3 && !e.ambiguous },
+        "page50" => {
+            let value = std.text.repeat("x", 3072)
+            for i in 0u64..50u64 {
+                let key = if i < 10 { "chunk0${i}" } else { "chunk${i}" }
+                let _ = etcd.put(key, value)?
+            }
+            let page = etcd.EtcdRead.get_page("chunk", .First, 20)?.range
+            page.kvs.len() == 20 && page.more && page.count == 50 && eq(page.kvs[0], "chunk00", value) && eq(page.kvs[19], "chunk19", value)
+        },
+        _ => false,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let args = std.os.args()
+    let which = args[2]
+    let ok = try {
+        if args[0] == "memory" {
+            provide { etcd.Etcd.Memory } { exercise(which)? }
+        } else {
+            provide { etcd.tls.TlsSys, etcd.Etcd.Live } {
+                let dir = args[1]
+                let tls = etcd.TlsConfig { ca_path: "${dir}/ca.crt", cert_path: "${dir}/client.crt", key_path: "${dir}/client.key" }
+                if which == "large" {
+                    tls.max_send_message_bytes = 7340032
+                    tls.max_recv_message_bytes = 7340032
+                }
+                if which == "timeout" { tls.timeout_ms = 750 }
+                if which == "no_retry" { tls.read_retries = 0 }
+                etcd.EtcdLiveCtrl.configure(args[0], tls)
+                exercise(which)?
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => return 3u8,
+        e => { std.sys.Stdio.eprintln("${which}: ${e.grpc_code} ${e.message} ambiguous=${e.ambiguous}"); return 2u8 },
+    }
+    if ok { 0u8 } else { 1u8 }
+}

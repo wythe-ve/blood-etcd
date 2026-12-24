@@ -8,9 +8,17 @@ pub struct MemEntry {
     pub version: i64,
 }
 
+/// Per-transaction limits for the in-memory etcd engine.
+@derive(Copy)
+pub struct MemoryLimits {
+    pub max_txn_ops: u64 = 128,
+    pub max_request_bytes: u64 = 1572864,
+}
+
 pub struct MemKv {
     pub revision: i64 = 1,
     pub entries: Map<str, MemEntry> = Map.new(),
+    pub limits: MemoryLimits = MemoryLimits {},
     priv cluster: ClusterId,
     priv scope: Option<ReadBatch> = .None,
 }
@@ -88,6 +96,7 @@ pub fn capture(checks: [etcd.pb.Compare], move reads: ReadBatch) -> Option<Image
 
 pub service Rehearsal {
     fn load(move image: Image);
+    fn set_limits(limits: MemoryLimits);
     fn revision() -> i64;
 }
 
@@ -193,7 +202,56 @@ fn key_text(key: [u8]) -> str fails { EtcdError } {
     }
 }
 
+fn request_too_large() -> EtcdError { etcd_err(false, 3, "etcdserver: request is too large") }
+
+fn MemoryLimits.check_txn(limits: MemoryLimits, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp]) fails { EtcdError } {
+    if checks.len() > limits.max_txn_ops || ops.len() > limits.max_txn_ops {
+        fail etcd_err(false, 3, "etcdserver: too many operations in txn request")
+    }
+    // Subtract the payload lower bound first. For the upper bound, each
+    // encoder item uses at most five one-byte tags plus ten bytes per
+    // length or scalar. A prefix end is no longer than its encoded start.
+    let remaining = limits.max_request_bytes
+    let prefix_ends: u64 = 0
+    for i in 0..checks.len() {
+        let cmp = checks[i]
+        let key_len = cmp.key.len()
+        if key_len > remaining { fail request_too_large() }
+        remaining -= key_len
+        match cmp.target {
+            .Value(value) => {
+                if value.len() > remaining { fail request_too_large() }
+                remaining -= value.len()
+            },
+            _ => (),
+        }
+    }
+    for i in 0..ops.len() {
+        let key_len = match ops[i] {
+            .Put { key, .. } | .Delete { key } | .Range { key } => key.len(),
+            .RangePrefix { prefix, .. } => std.num.max<u64>(1, prefix.len()),
+        }
+        if key_len > remaining { fail request_too_large() }
+        remaining -= key_len
+        match ops[i] {
+            .Put { value, .. } => {
+                if value.len() > remaining { fail request_too_large() }
+                remaining -= value.len()
+            },
+            .RangePrefix { .. } => prefix_ends += key_len,
+            _ => (),
+        }
+    }
+    if prefix_ends <= remaining && checks.len() + ops.len() <= (remaining - prefix_ends) / 55 {
+        return
+    }
+    if etcd.pb.encode_txn_request(checks, ops).len() > limits.max_request_bytes {
+        fail request_too_large()
+    }
+}
+
 fn MemKv.run_txn(mut m: MemKv, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode) -> etcd.pb.TxnResponse fails { EtcdError } {
+    m.limits.check_txn(checks, ops)?
     let mode = validate_txn(checks, ops, allowed)?
     let keys: Vec<str> = []
     let changes = false
@@ -299,7 +357,15 @@ pub layer Etcd.Memory: EtcdRead, EtcdWrite, Rehearsal {
     let kv: Shared<Mutex<MemKv>> = Shared.new_mutex<MemKv>(MemKv.new())
 
     fn load(move image: Image) {
-        Shared.with_mutex<MemKv, ()>(kv) { mut st => st = move image.data }
+        Shared.with_mutex<MemKv, ()>(kv) { mut st =>
+            let limits = st.limits
+            st = move image.data
+            st.limits = limits
+        }
+    }
+
+    fn set_limits(limits: MemoryLimits) {
+        Shared.with_mutex<MemKv, ()>(kv) { mut st => st.limits = limits }
     }
 
     fn revision() -> i64 {

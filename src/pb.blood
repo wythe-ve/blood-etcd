@@ -268,9 +268,9 @@ fn decode_range_reader(mut r: proto.Reader, src: [u8]) -> RangeResponse fails { 
     out
 }
 
-pub fn decode_range_response(src: [u8]) -> RangeResponse fails { PbError } {
+pub fn decode_range_response(src: [u8], max_bytes: u64 = 4_194_304) -> RangeResponse fails { PbError } {
     let out = try {
-        let r = proto.Reader.new(src, proto.Options.standard())?
+        let r = proto.Reader.new(src, proto.Options { max_message_bytes: max_bytes })?
         decode_range_reader(mut r, src)?
     } catch {
         e => fail from_proto_err(e),
@@ -324,12 +324,12 @@ fn txn_op_kind(op: TxnOp) -> u32 {
     }
 }
 
-pub fn decode_txn_response(src: [u8], ops: [TxnOp]) -> TxnResponse fails { PbError } {
+pub fn decode_txn_response(src: [u8], ops: [TxnOp], max_bytes: u64 = 4_194_304) -> TxnResponse fails { PbError } {
     let out = TxnResponse {}
     let n: u64 = 0
     let invalid_op = false
     try {
-        let r = proto.Reader.new(src, proto.Options.standard())?
+        let r = proto.Reader.new(src, proto.Options { max_message_bytes: max_bytes })?
         while r.next(src)? is .Some(f) {
             match f.number() {
                 1u32 => {

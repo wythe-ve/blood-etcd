@@ -1,0 +1,104 @@
+namespace etcd
+
+test "memory limits comparisons and operations independently, including snapshots" {
+    provide { Etcd.Memory } {
+        let checks: Vec<etcd.pb.Compare> = []
+        let reads = ReadBatch.new(129)
+        for _ in 0..128 {
+            checks.push(etcd.pb.Compare { key: etcd.pb.str_bytes("/missing"), target: .Version(0) })
+            reads.key("/missing")
+        }
+        let rev = Rehearsal.revision()
+        let at_limit = EtcdRead.snapshot(checks.view_of(), reads)?
+        assert at_limit.succeeded && at_limit.range_results.len() == 128
+
+        checks.push(etcd.pb.Compare { key: etcd.pb.str_bytes("/missing"), target: .Version(0) })
+        let too_many_checks = try {
+            let _ = EtcdWrite.txn(checks.view_of(), [.Put { key: etcd.pb.str_bytes("/missing"), value: [1u8] }])?
+            false
+        } catch {
+            err => err.grpc_code == 3 && !err.ambiguous,
+        }
+        assert too_many_checks
+        assert EtcdRead.get("/missing")?.kvs.is_empty()
+
+        reads.key("/missing")
+        let too_many_reads = try {
+            let _ = EtcdRead.snapshot([], reads)?
+            false
+        } catch {
+            err => err.grpc_code == 3 && !err.ambiguous,
+        }
+        assert too_many_reads
+
+        Rehearsal.set_limits(MemoryLimits { max_txn_ops: 129 })
+        let raised = EtcdRead.snapshot(checks.view_of(), reads)?
+        assert raised.succeeded && raised.range_results.len() == 129
+        assert Rehearsal.revision() == rev
+    }
+}
+
+test "MemKv rejects the default oversized write and accepts it at its exact encoded size" {
+    let kv = MemKv.new()
+    let value = Vec.with_capacity<u8>(1572864)
+    for _ in 0..1572864 { value.push(42u8) }
+    let ops: Vec<etcd.pb.TxnOp> = [.Put { key: etcd.pb.str_bytes("/large"), value: move value }]
+    let rev = kv.revision
+    let default_rejected = try {
+        let _ = kv.txn([], ops.view_of())?
+        false
+    } catch {
+        err => err.grpc_code == 3 && !err.ambiguous,
+    }
+    assert default_rejected
+    let size = etcd.pb.encode_txn_request([], ops.view_of()).len()
+    kv.limits = MemoryLimits { max_request_bytes: size - 1 }
+    let one_byte_over = try {
+        let _ = kv.txn([], ops.view_of())?
+        false
+    } catch {
+        err => err.grpc_code == 3 && !err.ambiguous,
+    }
+    assert one_byte_over
+    assert kv.revision == rev && kv.get("/large").kvs.is_empty()
+
+    kv.limits = MemoryLimits { max_request_bytes: size }
+    let accepted = kv.txn([], ops.view_of())?
+    assert accepted.succeeded && accepted.header.revision == rev + 1
+    assert kv.get("/large").kvs[0].value.len() == 1572864
+}
+
+test "rehearsal preserves both local limits across image loads" {
+    provide { Etcd.Memory } {
+        let scope = ReadBatch.new(1)
+        scope.prefix("/", 1)
+        let .Some(image) = capture([], move scope)? else { assert false; return }
+        provide { Etcd.Memory } {
+            Rehearsal.set_limits(MemoryLimits { max_txn_ops: 1, max_request_bytes: 16 })
+            Rehearsal.load(move image)
+            let rev = Rehearsal.revision()
+            let reads = ReadBatch.new(2)
+            reads.key("/a")
+            assert EtcdRead.snapshot([], reads)?.succeeded
+            reads.key("/b")
+            let count_rejected = try {
+                let _ = EtcdRead.snapshot([], reads)?
+                false
+            } catch {
+                err => err.message == "etcdserver: too many operations in txn request",
+            }
+            assert count_rejected
+
+            let long_read = ReadBatch.new(1)
+            long_read.prefix("/long/", 1)
+            let size_rejected = try {
+                let _ = EtcdRead.snapshot([], long_read)?
+                false
+            } catch {
+                err => err.message == "etcdserver: request is too large",
+            }
+            assert size_rejected
+            assert Rehearsal.revision() == rev
+        }
+    }
+}
