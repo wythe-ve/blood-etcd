@@ -304,6 +304,62 @@ static bool set_peer_identity(SSL *ssl, const char *host, bool numeric) {
         X509_VERIFY_PARAM_set1_host(param, host, 0) == 1;
 }
 
+// OpenSSL's default socket BIO can deliver SIGPIPE when the peer closes.
+// All TLS output (including alerts during reads and shutdown) must use send
+// with MSG_NOSIGNAL. Leave the application's signal disposition untouched.
+static int socket_write(BIO *bio, const char *data, int size) {
+    int fd = (int)(intptr_t)BIO_get_data(bio);
+    BIO_clear_retry_flags(bio);
+    int n = (int)send(fd, data, (size_t)size, MSG_NOSIGNAL);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        BIO_set_retry_write(bio);
+    }
+    return n;
+}
+
+static long socket_ctrl(BIO *bio, int cmd, long arg, void *ptr) {
+    (void)bio;
+    (void)arg;
+    (void)ptr;
+    return cmd == BIO_CTRL_FLUSH; // No output buffering.
+}
+
+static pthread_once_t write_once = PTHREAD_ONCE_INIT;
+static BIO_METHOD *write_method;
+
+static void init_write_method(void) {
+    int index = BIO_get_new_index();
+    if (index < 0) {
+        return;
+    }
+    BIO_METHOD *method = BIO_meth_new(index | BIO_TYPE_SOURCE_SINK, "etcd socket writer");
+    if (method && BIO_meth_set_write(method, socket_write) && BIO_meth_set_ctrl(method, socket_ctrl)) {
+        write_method = method;
+    } else {
+        BIO_meth_free(method);
+    }
+}
+
+static bool attach_socket(SSL *ssl, int fd) {
+    pthread_once(&write_once, init_write_method);
+    if (!write_method) {
+        return false;
+    }
+    BIO *out = BIO_new(write_method);
+    if (!out) {
+        return false;
+    }
+    BIO *in = BIO_new_socket(fd, BIO_NOCLOSE);
+    if (!in) {
+        BIO_free(out);
+        return false;
+    }
+    BIO_set_data(out, (void *)(intptr_t)fd);
+    BIO_set_init(out, 1);
+    SSL_set_bio(ssl, in, out);
+    return true;
+}
+
 static bool tls_wants_io(int error) {
     return error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE;
 }
@@ -345,7 +401,7 @@ etcd_tls_conn_t *etcd_tls_connect(
         goto fail;
     }
     *status = -11;
-    if (SSL_set_fd(ssl, fd) != 1) {
+    if (!attach_socket(ssl, fd)) {
         goto fail;
     }
 

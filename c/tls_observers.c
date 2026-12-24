@@ -38,3 +38,26 @@ static int observe_shutdown(SSL *ssl) {
 #define getaddrinfo lookup
 #define SSL_shutdown observe_shutdown
 #include "etcd_tls.c"
+
+// Close the peer before the first handshake write: a normal socket write
+// would terminate the test process instead of reporting EPIPE.
+int etcd_tls_test_closed_peer(void) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) {
+        return 0;
+    }
+    close(pair[1]);
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    SSL *ssl = ctx ? SSL_new(ctx) : NULL;
+    int failed_write = 0;
+    if (ssl && attach_socket(ssl, pair[0])) {
+        ERR_clear_error();
+        errno = 0;
+        int result = SSL_connect(ssl);
+        failed_write = result < 0 && errno == EPIPE && SSL_get_error(ssl, result) == SSL_ERROR_SYSCALL;
+    }
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    close(pair[0]);
+    return failed_write;
+}

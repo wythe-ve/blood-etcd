@@ -10,6 +10,7 @@ Package {
             "etcd_tls_abort"
             "etcd_tls_test_stalled_lookups"
             "etcd_tls_test_shutdown_calls"
+            "etcd_tls_test_closed_peer"
         ]
         linux: Link {
             c_sources: ["tls_observers.c"]

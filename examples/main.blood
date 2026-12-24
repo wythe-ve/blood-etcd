@@ -6,7 +6,7 @@ fn describe(key: str) -> str needs { etcd.EtcdRead } fails { etcd.EtcdError } {
     "Revision ${row.mod_revision}, ${row.value.len()} bytes"
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let args = std.os.args()
     try {
         if args.is_empty() {
@@ -19,7 +19,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.P
                 std.sys.Stdio.write_out("Updated: ${saved.succeeded}, stale update accepted: ${stale.succeeded}\n${info}\n")?
             }
         } else if args.len() == 3 {
-            std.sys.Process.ignore_sigpipe()
             provide { etcd.tls.TlsSys, etcd.Etcd.Live } {
                 let dir = args[2]
                 etcd.EtcdLiveCtrl.configure(args[0], etcd.TlsConfig {

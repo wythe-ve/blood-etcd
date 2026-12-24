@@ -5,6 +5,7 @@ namespace etcd.tls_interop
 pub extern service Observers {
     fn stalled() -> i32 = "etcd_tls_test_stalled_lookups";
     fn shutdowns() -> i32 = "etcd_tls_test_shutdown_calls";
+    fn closed_peer() -> i32 = "etcd_tls_test_closed_peer";
 }
 
 @derive(Copy)
@@ -91,6 +92,12 @@ test "mTLS numeric hosts omit SNI and require an IP SAN, not a numeric DNS name"
     provide { std.sys.Host, etcd.tls.TlsSys, Observers } {
         check_peer("127.0.0.1", "DNS:127.0.0.1", "tls", .Close, -16, "-|rejected")?
         check_peer("127.0.0.1", "IP:127.0.0.1", "tls", .Close, 0, "-|clean")?
+    }
+}
+
+test "a closed peer reports a handshake write error without terminating the process" {
+    provide { Observers } {
+        assert Observers.closed_peer() == 1
     }
 }
 
