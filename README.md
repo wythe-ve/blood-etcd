@@ -68,4 +68,6 @@ The defaults read `ca.crt`, `client.crt` and `client.key` from the working direc
 
 ## Why C?
 
-The [native transport](c/etcd_tls.c) handles Linux sockets, OpenSSL mutual TLS and HTTP/2 negotiation via ALPN. Blood implements the etcd protocol, transactions and [in-memory backend](src/memory.blood).
+`blood-etcd` requires mutual TLS: the client verifies the server **and presents its own certificate**. [Blood 0.0.21’s TLS library](https://github.com/anomalyco/blood/blob/v0.0.21/pkg/tls/README.md) verifies server certificates but doesn’t support client certificate authentication. Its authors also describe it as unaudited and advise against production use.
+
+The [C transport](c/etcd_tls.c) uses OpenSSL for mutual TLS and HTTP/2 negotiation via ALPN over Linux sockets. Blood implements the etcd protocol, transactions and [in-memory backend](src/memory.blood).
