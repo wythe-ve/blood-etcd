@@ -5,7 +5,7 @@ Package {
     deps: [
         Dep {
             name: "etcd"
-            source: .Git { url: "https://github.com/wythe-ve/blood-etcd.git", tag: "v0.2.0" }
+            source: .Git { url: "https://github.com/wythe-ve/blood-etcd.git", tag: "v0.3.0" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
             allow_ffi: true
         }

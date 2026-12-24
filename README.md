@@ -8,14 +8,16 @@ Write a transaction once. Run it against etcd over mutual TLS, test it in memory
 ```blood
 namespace example
 
-test "a stale writer cannot overwrite a newer value" {
+test "advance a job only if the observed state is still current" {
     provide { etcd.Etcd.Memory } {
-        let first = etcd.create("color", b"red")?
-        let rev = first.header.revision
-        assert etcd.replace("color", rev, b"blue")?.succeeded
-        assert !etcd.replace("color", rev, b"green")?.succeeded
-        let .Some(row) = etcd.get("color")? else { assert false; return }
-        assert std.bytes.eq(row.value.view_of(), b"blue")
+        let key = "jobs/demo"
+        let .Vacant(free) = etcd.entry(key)? else { assert false; return }
+        assert free.insert(b"queued")?.succeeded
+
+        let .Occupied(job) = etcd.entry(key)? else { assert false; return }
+        assert std.bytes.eq(job.get().value.view_of(), b"queued")
+        assert job.replace(b"running")?.succeeded
+        assert !job.delete()?.succeeded
     }
 }
 ```
@@ -25,7 +27,7 @@ test "a stale writer cannot overwrite a newer value" {
 Use Linux with [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21), Clang 16+ and OpenSSL development headers (`libssl-dev` on Debian). No server or certificates needed for the in-memory examples.
 
 ```sh
-git clone --branch v0.2.0 https://github.com/wythe-ve/blood-etcd.git
+git clone --branch v0.3.0 https://github.com/wythe-ve/blood-etcd.git
 cd blood-etcd/examples
 blood pkg lock
 blood run
@@ -51,10 +53,13 @@ blood run -- https://127.0.0.1:2379 demo/color /path/to/certs
 | Distinguish a missing key from an empty value | `etcd.get(key)` returns `Option<KeyValue>` |
 | Write, create only if absent, or delete | `etcd.put`, `etcd.create`, `etcd.delete` |
 | Update only if the key hasn't changed | `etcd.replace(key, row.mod_revision, value)` |
-| Commit several changes atomically | `etcd.EtcdWrite.txn(checks, ops)` |
+| Decide from the current value or absence | `etcd.entry(key)` returns `Occupied` or `Vacant` |
+| Guard several changes atomically | `etcd.EtcdWrite.txn([observed.compare()], ops)` |
 | Page through a prefix | `etcd.EtcdRead.get_page(prefix, cursor, limit)` |
 | Read multiple ranges at one revision | `etcd.EtcdRead.snapshot(checks, reads)` |
 | Try changes without writing back | [`etcd.capture` and `etcd.Rehearsal.load`](examples/example_tests.blood) |
+
+An entry is a snapshot, not a lock. `entry` reads once; `get()` on an occupied entry borrows that snapshot. Use it with the same store. `insert` requires absence at commit time; `replace` and `delete` require the observed modification revision. `compare()` supplies the same guard for a transaction without another read.
 
 A failed comparison returns `succeeded: false` and applies nothing. If `EtcdError.ambiguous` is true, the server **may have committed**. Read back the relevant state before retrying.
 

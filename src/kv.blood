@@ -17,6 +17,64 @@ priv fn put_if(key: [u8], value: [u8], move target: etcd.pb.CompareTarget) -> et
     EtcdWrite.txn([move check], [put_op(key, value)])?
 }
 
+/// A point-in-time observation, not a lock. Use it with the same store that
+/// supplied it. A failed comparison returns `succeeded: false`; read again
+/// before making another decision.
+pub enum Entry {
+    Vacant { slot: VacantEntry },
+    Occupied { slot: OccupiedEntry },
+}
+
+pub struct VacantEntry {
+    priv key: str,
+}
+
+pub struct OccupiedEntry {
+    priv row: etcd.pb.KeyValue,
+}
+
+/// Reads once. Only a subsequent insert, replace or delete issues a write.
+pub fn entry(key: str) -> Entry needs { EtcdRead } fails { EtcdError } {
+    let observed = etcd.get(key)?
+    match move observed {
+        .None => .Vacant(VacantEntry { key: key.clone() }),
+        .Some(row) => .Occupied(OccupiedEntry { row: move row }),
+    }
+}
+
+/// Guards a transaction with this observation: absence at commit time or
+/// the same modification revision. No additional read is performed.
+pub fn Entry.compare(observed: Entry) -> etcd.pb.Compare {
+    match observed {
+        .Vacant(slot) => etcd.pb.Compare { key: std.bytes.of_str(slot.key), target: .Version(0) },
+        .Occupied(slot) => slot.revision_check(),
+    }
+}
+
+priv fn OccupiedEntry.revision_check(slot: OccupiedEntry) -> etcd.pb.Compare {
+    etcd.pb.Compare { key: slot.row.key.clone(), target: .ModRevision(slot.row.mod_revision) }
+}
+
+/// Inserts only if the key is still absent at commit time.
+pub fn VacantEntry.insert(slot: VacantEntry, value: [u8]) -> etcd.pb.TxnResponse needs { EtcdWrite } fails { EtcdError } {
+    etcd.create(slot.key, value)?
+}
+
+/// Borrows the original value and metadata without another read.
+pub fn OccupiedEntry.get(slot: OccupiedEntry) -> view etcd.pb.KeyValue from { slot } {
+    slot.row
+}
+
+/// Replaces only the revision observed by `entry`.
+pub fn OccupiedEntry.replace(slot: OccupiedEntry, value: [u8]) -> etcd.pb.TxnResponse needs { EtcdWrite } fails { EtcdError } {
+    put_if(slot.row.key.view_of(), value, .ModRevision(slot.row.mod_revision))?
+}
+
+/// Deletes only the revision observed by `entry`, never a later recreation.
+pub fn OccupiedEntry.delete(slot: OccupiedEntry) -> etcd.pb.TxnResponse needs { EtcdWrite } fails { EtcdError } {
+    EtcdWrite.txn([slot.revision_check()], [.Delete { key: slot.row.key.clone() }])?
+}
+
 /// Writes a value unconditionally, creating the key if absent.
 pub fn put(key: str, value: [u8]) -> etcd.pb.TxnResponse needs { EtcdWrite } fails { EtcdError } {
     EtcdWrite.txn([], [put_op(key, value)])?

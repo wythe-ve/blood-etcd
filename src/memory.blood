@@ -250,21 +250,16 @@ fn MemKv.run_txn(mut m: MemKv, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], 
         let key_str = keys[i]
         match ops[i] {
             .Put { value, .. } => {
-                let next_entry = match m.entries.get_view(key_str) {
-                    .Some(prev) => MemEntry {
-                        value: value.clone(),
-                        create_revision: prev.create_revision,
-                        mod_revision: rev,
-                        version: prev.version + 1,
+                let _ = m.entries.update_or_insert_str(key_str,
+                    || -> MemEntry {
+                        MemEntry { value: value.clone(), create_revision: rev, mod_revision: rev, version: 1 }
                     },
-                    .None => MemEntry {
-                        value: value.clone(),
-                        create_revision: rev,
-                        mod_revision: rev,
-                        version: 1,
+                    |mut current: MemEntry| {
+                        current.value = value.clone()
+                        current.mod_revision = rev
+                        current.version += 1
                     },
-                }
-                m.entries.insert(key_str.clone(), move next_entry)
+                )
             },
             .Delete { .. } => {
                 let _ = m.entries.remove(key_str)

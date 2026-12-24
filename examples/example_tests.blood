@@ -11,21 +11,37 @@ test "a stale writer cannot overwrite a newer value" {
     }
 }
 
+test "advance a job only if the observed state is still current" {
+    provide { etcd.Etcd.Memory } {
+        let key = "jobs/demo"
+        let .Vacant(free) = etcd.entry(key)? else { assert false; return }
+        assert free.insert(b"queued")?.succeeded
+
+        let .Occupied(job) = etcd.entry(key)? else { assert false; return }
+        assert std.bytes.eq(job.get().value.view_of(), b"queued")
+        assert job.replace(b"running")?.succeeded
+        assert !job.delete()?.succeeded
+    }
+}
+
 test "rehearse an atomic change without writing to the source" {
     provide { etcd.Etcd.Memory } {
-        let saved = etcd.put("jobs/active", b"build")?
+        let _ = etcd.put("jobs/active", b"build")?
         let reads = etcd.ReadBatch.new(1)
         reads.prefix("jobs/", 10)
         let .Some(image) = etcd.capture([], move reads)? else { assert false; return }
 
         provide { etcd.Etcd.Memory } {
             etcd.Rehearsal.load(move image)
-            let check = etcd.pb.Compare { key: b"jobs/active", target: .ModRevision(saved.header.revision) }
+            let active = etcd.entry("jobs/active")?
+            let done = etcd.entry("jobs/done")?
+            assert active is .Occupied(_) && done is .Vacant(_)
             let changes: Vec<etcd.pb.TxnOp> = [
                 .Delete { key: b"jobs/active" },
                 .Put { key: b"jobs/done", value: b"build" },
             ]
-            assert etcd.EtcdWrite.txn([check], changes.view_of())?.succeeded
+            let checks = [active.compare(), done.compare()]
+            assert etcd.EtcdWrite.txn(checks, changes.view_of())?.succeeded
             assert etcd.get("jobs/active")? is .None
             assert etcd.get("jobs/done")? is .Some(_)
             assert (try etcd.get("other/key")) is .Err(_)

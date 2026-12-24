@@ -1,7 +1,7 @@
 Package {
     name: "etcd"
     toolchain: "0.0.21"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "src"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

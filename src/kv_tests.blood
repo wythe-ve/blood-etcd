@@ -1,5 +1,66 @@
 namespace etcd
 
+test "entry distinguishes empty from absent and preserves creation metadata on update" {
+    provide { Etcd.Memory } {
+        let key = "/entry/empty"
+        let .Vacant(free) = etcd.entry(key)? else { assert false; return }
+        let created = free.insert(b"")?
+        assert created.succeeded
+        let conflict = free.insert(b"lost")?
+        assert !conflict.succeeded && conflict.header.revision == created.header.revision
+
+        let .Occupied(current) = etcd.entry(key)? else { assert false; return }
+        assert current.get().value.is_empty() && current.get().version == 1
+        let _ = etcd.put("/entry/another", b"other")?
+        let updated = current.replace(b"next")?
+        assert updated.succeeded && current.get().mod_revision == created.header.revision
+        let stale = current.replace(b"stale")?
+        assert !stale.succeeded && stale.header.revision == updated.header.revision
+
+        let .Occupied(latest) = etcd.entry(key)? else { assert false; return }
+        assert latest.get().create_revision == created.header.revision
+        assert latest.get().mod_revision == updated.header.revision
+        assert latest.get().version == 2 && std.bytes.eq(latest.get().value.view_of(), b"next")
+    }
+}
+
+test "a recreated key rejects an old entry even with identical bytes and version" {
+    provide { Etcd.Memory } {
+        let key = "/entry/recreated"
+        let _ = etcd.put(key, b"same")?
+        let .Occupied(old) = etcd.entry(key)? else { assert false; return }
+        assert old.delete()?.succeeded
+        let second = etcd.create(key, b"same")?
+        assert second.succeeded
+        assert !old.delete()?.succeeded && !old.replace(b"stale")?.succeeded
+        let .Occupied(fresh) = etcd.entry(key)? else { assert false; return }
+        assert fresh.get().create_revision == second.header.revision && fresh.get().version == 1
+        assert std.bytes.eq(fresh.get().value.view_of(), b"same")
+        assert fresh.delete()?.succeeded
+        assert etcd.entry(key)? is .Vacant(_)
+    }
+}
+
+test "entry comparisons guard other keys against creation and same-value rewrites" {
+    provide { Etcd.Memory } {
+        let key = "/entry/policy"
+        let write = [etcd.pb.TxnOp.Put { key: b"/entry/owner", value: b"allowed" }]
+        let absent = etcd.entry(key)?
+        let _ = etcd.put(key, b"open")?
+        assert !EtcdWrite.txn([absent.compare()], write)?.succeeded
+        let seen = etcd.entry(key)?
+        let _ = etcd.put(key, b"open")?
+        assert !EtcdWrite.txn([seen.compare()], write)?.succeeded
+        assert etcd.get("/entry/owner")? is .None
+
+        let fresh = etcd.entry(key)?
+        let _ = etcd.put("/entry/unrelated", b"other")?
+        assert EtcdWrite.txn([fresh.compare()], write)?.succeeded
+        let .Some(owner) = etcd.get("/entry/owner")? else { assert false; return }
+        assert std.bytes.eq(owner.value.view_of(), b"allowed")
+    }
+}
+
 test "etcd.replace rejects a stale writer after another writer wins" {
     provide { Etcd.Memory } {
         let key = "/kv/race"

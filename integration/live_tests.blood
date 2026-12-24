@@ -115,6 +115,36 @@ priv fn check_delete_and_rejections()
     assert etcd.get("/live/deleted")? is .None
 }
 
+priv fn check_entry_conflicts()
+    needs { etcd.EtcdRead, etcd.EtcdWrite, std.test.Asserts } fails { etcd.EtcdError } {
+    let key = "/live/entry-conflict"
+    let .Vacant(first) = etcd.entry(key)? else { fail etcd.etcd_err(false, 13, "entry key already exists") }
+    let absent = etcd.entry(key)?
+    let .Vacant(stale) = absent else { fail etcd.etcd_err(false, 13, "entry key already exists") }
+    assert first.insert(b"original")?.succeeded
+    assert !stale.insert(b"conflicting")?.succeeded
+    let write = [etcd.pb.TxnOp.Put { key: b"/live/forbidden", value: b"stale" }]
+    assert !etcd.EtcdWrite.txn([absent.compare()], write)?.succeeded
+
+    let seen = etcd.entry(key)?
+    let .Occupied(original) = seen else { fail etcd.etcd_err(false, 13, "entry insert missing") }
+    assert std.bytes.eq(original.get().value.view_of(), b"original")
+    assert original.delete()?.succeeded
+    let .Vacant(deleted) = etcd.entry(key)? else { fail etcd.etcd_err(false, 13, "entry delete left key present") }
+    assert deleted.insert(b"recreated")?.succeeded
+    assert !original.delete()?.succeeded
+    assert !etcd.EtcdWrite.txn([seen.compare()], write)?.succeeded
+
+    let .Occupied(fresh) = etcd.entry(key)? else { fail etcd.etcd_err(false, 13, "stale delete removed recreated key") }
+    assert std.bytes.eq(fresh.get().value.view_of(), b"recreated")
+    let updated = fresh.replace(b"updated")?
+    assert updated.succeeded && !fresh.replace(b"lost")?.succeeded
+    let .Occupied(latest) = etcd.entry(key)? else { fail etcd.etcd_err(false, 13, "updated entry missing") }
+    assert latest.get().mod_revision == updated.header.revision && std.bytes.eq(latest.get().value.view_of(), b"updated")
+    assert latest.delete()?.succeeded
+    assert etcd.entry(key)? is .Vacant(_)
+}
+
 test "real etcd v3 KV over mutual TLS" {
     provide { std.sys.Host, etcd.tls.TlsSys, etcd.Etcd.Live } {
         let .Some(endpoint) = std.sys.Env.var("BLOOD_ETCD_LIVE_ENDPOINT") else {
@@ -150,5 +180,6 @@ test "real etcd v3 KV over mutual TLS" {
         check_pages()?
         check_connection(endpoint, tls, pki, cluster)?
         check_delete_and_rejections()?
+        check_entry_conflicts()?
     }
 }
