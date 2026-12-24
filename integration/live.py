@@ -149,10 +149,11 @@ def live(root):
     copy_package(work)
     blood_env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1", TMPDIR=str(root))
     # Resolve the locked dependencies and typecheck before starting the server.
-    subprocess.run(
-        ("blood", "--no-color", "check"), cwd=work, env=blood_env,
-        stdin=subprocess.DEVNULL, check=True, timeout=180,
-    )
+    for args in (("pkg", "fetch"), ("check",)):
+        subprocess.run(
+            ("blood", "--no-color", *args), cwd=work, env=blood_env,
+            stdin=subprocess.DEVNULL, check=True, timeout=180,
+        )
     issue_certificates(pki)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("ETCD_", "ETCDCTL_"))}
     env.update(ETCDCTL_API="3", NO_PROXY=LOOPBACK, no_proxy=LOOPBACK, TMPDIR=str(root))

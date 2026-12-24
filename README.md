@@ -70,7 +70,7 @@ The [C transport](c/etcd_tls.c) uses Linux sockets and OpenSSL for mutual TLS an
 
 ## Verify
 
-From the repository root, run `blood check`, `blood lint src/` and `blood test`. With Python 3.11+, OpenSSL, `etcd` and `etcdctl` on `PATH`, run the [TLS peer tests](c/tls_peer.py) and a disposable loopback cluster:
+From the repository root, run `blood pkg fetch`, `blood check`, `blood lint src/` and `blood test`. With Python 3.11+, OpenSSL, `etcd` and `etcdctl` on `PATH`, run the [TLS peer tests](c/tls_peer.py) and a disposable loopback cluster:
 
 ```sh
 python3 -B c/tls_peer.py
