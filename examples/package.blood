@@ -1,11 +1,11 @@
 Package {
     name: "example"
-    toolchain: "0.0.21"
+    toolchain: "0.0.23"
     entry: "example.main"
     deps: [
         Dep {
             name: "etcd"
-            source: .Git { url: "https://github.com/wythe-ve/blood-etcd.git", tag: "v0.4.0" }
+            source: .Git { url: "https://github.com/wythe-ve/blood-etcd.git", tag: "v0.5.0" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
             allow_ffi: true
         }

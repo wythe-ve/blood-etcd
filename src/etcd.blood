@@ -48,11 +48,11 @@ enum TxnMode {
     Mutating,
 }
 
-fn TxnMode.after_submission(mode: TxnMode) -> CommitOutcome {
+priv fn TxnMode.after_submission(mode: TxnMode) -> CommitOutcome {
     if mode is .Mutating { .Indeterminate } else { .Known }
 }
 
-fn from_status(status: grpc.Status, outcome: CommitOutcome) -> EtcdError {
+priv fn from_status(status: grpc.Status, outcome: CommitOutcome) -> EtcdError {
     let code = status.code.to_u8().to_i32()
     if outcome is .Indeterminate {
         etcd_ambiguous_err(code, status.message)
@@ -137,7 +137,7 @@ const RANGE_CHUNK_SIZE: i64 = 64
 const PAGE_COMPACTION_RESTARTS: u64 = 3
 const RANGE_PATH: str = "/etcdserverpb.KV/Range"
 
-fn deadline_ms(tls: TlsConfig) -> i64 needs { std.sys.Clock } fails { EtcdError } {
+priv fn deadline_ms(tls: TlsConfig) -> i64 needs { std.sys.Clock } fails { EtcdError } {
     if tls.timeout_ms <= 0 { fail etcd_err(false, 3, "invalid etcd timeout") }
     if tls.max_send_message_bytes == 0 || tls.max_recv_message_bytes == 0
         || tls.max_send_message_bytes > 0xffff_ffff || tls.max_recv_message_bytes > 0xffff_ffff {
@@ -146,11 +146,11 @@ fn deadline_ms(tls: TlsConfig) -> i64 needs { std.sys.Clock } fails { EtcdError 
     clock_ms().saturating_add(tls.timeout_ms)
 }
 
-fn clock_ms() -> i64 needs { std.sys.Clock } {
+priv fn clock_ms() -> i64 needs { std.sys.Clock } {
     (std.sys.Clock.now() / 1_000_000u64).to_i64()
 }
 
-fn remaining_ms(deadline: i64, outcome: CommitOutcome) -> i64 needs { std.sys.Clock } fails { EtcdError } {
+priv fn remaining_ms(deadline: i64, outcome: CommitOutcome) -> i64 needs { std.sys.Clock } fails { EtcdError } {
     let remaining = deadline - clock_ms()
     if remaining <= 0 {
         fail from_status(grpc.Status.deadline_exceeded("etcd RPC timed out"), outcome)
@@ -158,7 +158,7 @@ fn remaining_ms(deadline: i64, outcome: CommitOutcome) -> i64 needs { std.sys.Cl
     remaining
 }
 
-fn flush_out(mut c: EtcdConn, mut out: std.bytes.Bytes, remaining: i64, outcome: CommitOutcome) needs { etcd.tls.TlsSys } fails { EtcdError } {
+priv fn flush_out(mut c: EtcdConn, mut out: std.bytes.Bytes, remaining: i64, outcome: CommitOutcome) needs { etcd.tls.TlsSys } fails { EtcdError } {
     if out.len() == 0 { return }
     let rc = c.transport.write(out.view_of(), remaining)
     if rc == -2 {
@@ -170,7 +170,7 @@ fn flush_out(mut c: EtcdConn, mut out: std.bytes.Bytes, remaining: i64, outcome:
     out.consume(out.len())
 }
 
-fn connect_at(endpoint_url: str, tls: TlsConfig, expected_cluster: Option<ClusterId>, deadline: i64) -> EtcdConn needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
+priv fn connect_at(endpoint_url: str, tls: TlsConfig, expected_cluster: Option<ClusterId>, deadline: i64) -> EtcdConn needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
     let ep = parse_https_endpoint(endpoint_url)?
     let rem = remaining_ms(deadline, .Known)?
     let transport = try {
@@ -222,7 +222,7 @@ fn connect_at(endpoint_url: str, tls: TlsConfig, expected_cluster: Option<Cluste
     move c
 }
 
-fn EtcdConn.close(move c: EtcdConn) needs { etcd.tls.TlsSys } {
+priv fn EtcdConn.close(move c: EtcdConn) needs { etcd.tls.TlsSys } {
     let EtcdConn { transport, broken, .. } = move c
     if broken {
         etcd.tls.TlsConn.abort(move transport)
@@ -231,7 +231,7 @@ fn EtcdConn.close(move c: EtcdConn) needs { etcd.tls.TlsSys } {
     }
 }
 
-fn EtcdConn.verify_cluster(mut c: EtcdConn, header: etcd.pb.ResponseHeader, outcome: CommitOutcome) fails { EtcdError } {
+priv fn EtcdConn.verify_cluster(mut c: EtcdConn, header: etcd.pb.ResponseHeader, outcome: CommitOutcome) fails { EtcdError } {
     let received = ClusterId.check(header.cluster_id)
     if received is .None || (c.cluster_id is .Some(_) && received != c.cluster_id) {
         c.broken = true
@@ -241,12 +241,12 @@ fn EtcdConn.verify_cluster(mut c: EtcdConn, header: etcd.pb.ResponseHeader, outc
     c.cluster_id = received
 }
 
-fn h2_reset_err(code: u32, outcome: CommitOutcome) -> EtcdError {
+priv fn h2_reset_err(code: u32, outcome: CommitOutcome) -> EtcdError {
     // REFUSED_STREAM guarantees the server did not process the request.
     from_status(grpc.Status.h2_reset(code), if code == 7u32 { .Known } else { outcome })
 }
 
-fn grpc_rejection(status: grpc.Status, outcome: CommitOutcome) -> EtcdError {
+priv fn grpc_rejection(status: grpc.Status, outcome: CommitOutcome) -> EtcdError {
     // Well-formed application rejections with a definitive non-commit outcome.
     let rejected = match status.code {
         .InvalidArgument | .NotFound | .AlreadyExists | .PermissionDenied | .FailedPrecondition
@@ -256,29 +256,29 @@ fn grpc_rejection(status: grpc.Status, outcome: CommitOutcome) -> EtcdError {
     from_status(status, if rejected { .Known } else { outcome })
 }
 
-fn check_http_reply(status: u16, content: grpc.ContentType) fails { grpc.Status } {
+priv fn check_http_reply(status: u16, content: grpc.ContentType) fails { grpc.Status } {
     if status != 200u16 { fail grpc.Status.http_fallback(status) }
     if !content.is_grpc() { fail grpc.Status.unimplemented("unsupported etcd response content type") }
 }
 
-fn initial_reply(mut call: grpc.CallState, headers: Vec<http.H2Field>) fails { grpc.Status } {
+priv fn initial_reply(mut call: grpc.CallState, headers: Vec<http.H2Field>) fails { grpc.Status } {
     let head = grpc.parse_response_headers(headers)?
     check_http_reply(head.http_status, head.content_type)?
     call.apply_initial_headers(move head)?
 }
 
-fn trailers_only_reply(mut call: grpc.CallState, headers: Vec<http.H2Field>) fails { grpc.Status } {
+priv fn trailers_only_reply(mut call: grpc.CallState, headers: Vec<http.H2Field>) fails { grpc.Status } {
     let only = grpc.parse_trailers_only(headers)?
     check_http_reply(only.http_status, only.content_type)?
     call.apply_trailers_only(only)
 }
 
-fn finish_reply(mut call: grpc.CallState, trailers: Vec<http.H2Field>) fails { grpc.Status } {
+priv fn finish_reply(mut call: grpc.CallState, trailers: Vec<http.H2Field>) fails { grpc.Status } {
     let parsed = grpc.parse_trailers(trailers)?
     call.apply_trailers(parsed)
 }
 
-fn complete_reply(mut call: grpc.CallState, outcome: CommitOutcome) -> Vec<u8> fails { EtcdError } {
+priv fn complete_reply(mut call: grpc.CallState, outcome: CommitOutcome) -> Vec<u8> fails { EtcdError } {
     if call.terminal_status() is .Some(status) {
         if !status.is_ok() { fail grpc_rejection(status, outcome) }
         if call.take_message() is .Some(body) { return body }
@@ -286,7 +286,7 @@ fn complete_reply(mut call: grpc.CallState, outcome: CommitOutcome) -> Vec<u8> f
     fail from_status(grpc.Status.internal("missing gRPC unary response message"), outcome)
 }
 
-fn EtcdConn.unary_at(mut c: EtcdConn, path: str, request_pb: [u8], deadline: i64, mode: TxnMode) -> Vec<u8> needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
+priv fn EtcdConn.unary_at(mut c: EtcdConn, path: str, request_pb: [u8], deadline: i64, mode: TxnMode) -> Vec<u8> needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
     if c.broken || c.draining {
         fail etcd_err(true, 14, "etcd connection is not reusable")
     }
@@ -321,7 +321,7 @@ fn EtcdConn.unary_at(mut c: EtcdConn, path: str, request_pb: [u8], deadline: i64
     c.receive_reply(stream_id, mut out, deadline, outcome, lim)?
 }
 
-fn EtcdConn.receive_reply(mut c: EtcdConn, stream_id: u32, mut out: std.bytes.Bytes, deadline: i64, outcome: CommitOutcome, lim: grpc.EnvelopeLimits) -> Vec<u8> needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
+priv fn EtcdConn.receive_reply(mut c: EtcdConn, stream_id: u32, mut out: std.bytes.Bytes, deadline: i64, outcome: CommitOutcome, lim: grpc.EnvelopeLimits) -> Vec<u8> needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
     let call = grpc.CallState.new(stream_id, deadline.to_u64(), .Identity, lim, 1u64, lim.max_recv_message_bytes)
     let scratch: [u8; 16384] = [0u8; 16384]
     loop {
@@ -406,7 +406,7 @@ fn EtcdConn.receive_reply(mut c: EtcdConn, stream_id: u32, mut out: std.bytes.By
     }
 }
 
-fn decode_range(raw: [u8], max_bytes: u64) -> etcd.pb.RangeResponse fails { EtcdError } {
+priv fn decode_range(raw: [u8], max_bytes: u64) -> etcd.pb.RangeResponse fails { EtcdError } {
     try {
         etcd.pb.decode_range_response(raw, max_bytes)?
     } catch {
@@ -414,14 +414,14 @@ fn decode_range(raw: [u8], max_bytes: u64) -> etcd.pb.RangeResponse fails { Etcd
     }
 }
 
-fn byte_less(a: [u8], b: [u8]) -> bool {
+priv fn byte_less(a: [u8], b: [u8]) -> bool {
     for i in 0..std.num.min<u64>(a.len(), b.len()) {
         if a[i] != b[i] { return a[i] < b[i] }
     }
     a.len() < b.len()
 }
 
-fn check_range(page: etcd.pb.RangeResponse, start: [u8], end: [u8], limit: i64, revision: i64) fails { EtcdError } {
+priv fn check_range(page: etcd.pb.RangeResponse, start: [u8], end: [u8], limit: i64, revision: i64) fails { EtcdError } {
     let n = page.kvs.len().to_i64()
     if n > limit || page.more != (page.count > n) || page.count < n
         || (page.more && (n != limit || end.len() == 0)) || page.header.revision < revision {
@@ -455,7 +455,7 @@ fn EtcdConn.range_at(mut c: EtcdConn, start: [u8], end: [u8], limit: i64, rev: i
     page
 }
 
-fn EtcdConn.txn_at(mut c: EtcdConn, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], deadline: i64, mode: TxnMode) -> etcd.pb.TxnResponse needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
+priv fn EtcdConn.txn_at(mut c: EtcdConn, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], deadline: i64, mode: TxnMode) -> etcd.pb.TxnResponse needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
     let req = etcd.pb.encode_txn_request(checks, ops)
     let raw = c.unary_at("/etcdserverpb.KV/Txn", req.view_of(), deadline, mode)?
     let outcome = mode.after_submission()
@@ -473,7 +473,7 @@ fn EtcdConn.txn_at(mut c: EtcdConn, checks: [etcd.pb.Compare], ops: [etcd.pb.Txn
     result
 }
 
-fn check_read_range(op: etcd.pb.TxnOp, range: etcd.pb.RangeResponse) fails { EtcdError } {
+priv fn check_read_range(op: etcd.pb.TxnOp, range: etcd.pb.RangeResponse) fails { EtcdError } {
     match op {
         .Range { key } => check_range(range, key.view_of(), b"", 1, 0)?,
         .RangePrefix { prefix, limit } => {
@@ -485,16 +485,16 @@ fn check_read_range(op: etcd.pb.TxnOp, range: etcd.pb.RangeResponse) fails { Etc
     }
 }
 
-fn range_start(prefix: [u8]) -> Vec<u8> {
+priv fn range_start(prefix: [u8]) -> Vec<u8> {
     // An empty prefix means the full keyspace; etcd does not accept empty keys.
     if prefix.len() == 0 { [0u8] } else { prefix.to_vec() }
 }
 
-fn check_key(key: str) fails { EtcdError } {
+priv fn check_key(key: str) fails { EtcdError } {
     if key.is_empty() { fail etcd_err(false, 3, "empty etcd key") }
 }
 
-fn validate_txn(checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode) -> TxnMode fails { EtcdError } {
+priv fn validate_txn(checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode) -> TxnMode fails { EtcdError } {
     for i in 0..checks.len() {
         if checks[i].key.len() == 0 { fail etcd_err(false, 3, "empty etcd comparison key") }
     }
@@ -583,7 +583,7 @@ struct LiveEtcdState {
     cluster_id: Option<ClusterId> = .None,
 }
 
-fn LiveEtcdState.checkout(mut s: LiveEtcdState, deadline: i64) -> EtcdConn needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
+priv fn LiveEtcdState.checkout(mut s: LiveEtcdState, deadline: i64) -> EtcdConn needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
     let conn = std.mem.replace<Option<EtcdConn>>(mut s.conn, .None)
     match move conn {
         .Some(current) => move current,
@@ -595,7 +595,7 @@ fn LiveEtcdState.checkout(mut s: LiveEtcdState, deadline: i64) -> EtcdConn needs
     }
 }
 
-fn LiveEtcdState.checkin(mut s: LiveEtcdState, move c: EtcdConn) needs { etcd.tls.TlsSys } {
+priv fn LiveEtcdState.checkin(mut s: LiveEtcdState, move c: EtcdConn) needs { etcd.tls.TlsSys } {
     if c.broken || c.draining {
         EtcdConn.close(move c)
     } else {
@@ -603,11 +603,11 @@ fn LiveEtcdState.checkin(mut s: LiveEtcdState, move c: EtcdConn) needs { etcd.tl
     }
 }
 
-fn LiveEtcdState.close(mut s: LiveEtcdState) needs { etcd.tls.TlsSys } {
+priv fn LiveEtcdState.close(mut s: LiveEtcdState) needs { etcd.tls.TlsSys } {
     s.replace_conn(.None)
 }
 
-fn LiveEtcdState.replace_conn(mut s: LiveEtcdState, move conn: Option<EtcdConn>) needs { etcd.tls.TlsSys } {
+priv fn LiveEtcdState.replace_conn(mut s: LiveEtcdState, move conn: Option<EtcdConn>) needs { etcd.tls.TlsSys } {
     let previous = std.mem.replace<Option<EtcdConn>>(mut s.conn, move conn)
     match move previous {
         .Some(c) => EtcdConn.close(move c),
@@ -615,17 +615,17 @@ fn LiveEtcdState.replace_conn(mut s: LiveEtcdState, move conn: Option<EtcdConn>)
     }
 }
 
-fn release_live_state(move st: Shared<Mutex<LiveEtcdState>>) needs { etcd.tls.TlsSys } {
-    Shared.release_mutex_with<LiveEtcdState>(move st, |move s: LiveEtcdState| {
+priv fn release_live_state(move st: Shared<Mutex<LiveEtcdState>>) needs { etcd.tls.TlsSys } {
+    Shared.release_mutex_with<LiveEtcdState>(move st) { move s: LiveEtcdState =>
         let LiveEtcdState { conn, .. } = move s
         match move conn {
             .Some(c) => EtcdConn.close(move c),
             .None => (),
         }
-    })
+    }
 }
 
-fn LiveEtcdState.get_page(mut s: LiveEtcdState, prefix: str, cursor: PageCursor, limit: i64) -> KeyPage needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
+priv fn LiveEtcdState.get_page(mut s: LiveEtcdState, prefix: str, cursor: PageCursor, limit: i64) -> KeyPage needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
     let deadline = deadline_ms(s.tls)?
     scan_page(prefix, cursor, limit) { start, end, n, rev, mode =>
         try s.range(start, end, n, rev, mode, deadline)
@@ -635,11 +635,11 @@ fn LiveEtcdState.get_page(mut s: LiveEtcdState, prefix: str, cursor: PageCursor,
 // Return or discard the connection before deciding whether to try again.
 // Never refresh the deadline, cluster pin or requested snapshot revision.
 fn LiveEtcdState.rpc<T>(mut s: LiveEtcdState, deadline: i64, mode: TxnMode,
-    call: |mut EtcdConn| -> Result<T, EtcdError> from { call })
-    -> Result<T, EtcdError> needs { etcd.tls.TlsSys, std.sys.Clock } {
+    call: (mut EtcdConn) -> Result<T, EtcdError> from { call })
+    -> T needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
     let retries = if mode is .ReadOnly { s.tls.read_retries } else { 0u64 }
     loop {
-        let result = try {
+        let result: Result<T, EtcdError> = try {
             let _ = remaining_ms(deadline, .Known)?
             let conn = s.checkout(deadline)?
             let reply = call(mut conn)
@@ -647,9 +647,9 @@ fn LiveEtcdState.rpc<T>(mut s: LiveEtcdState, deadline: i64, mode: TxnMode,
             move reply
         } catch { err => .Err(err) }
         match move result {
-            .Ok(value) => return .Ok(move value),
+            .Ok(value) => return move value,
             .Err(err) => {
-                if retries == 0 || err.grpc_code != 14 || err.ambiguous { return .Err(move err) }
+                if retries == 0 || err.grpc_code != 14 || err.ambiguous { fail err }
                 retries -= 1
                 s.close()
             },
@@ -657,18 +657,14 @@ fn LiveEtcdState.rpc<T>(mut s: LiveEtcdState, deadline: i64, mode: TxnMode,
     }
 }
 
-fn live_txn(st: Shared<Mutex<LiveEtcdState>>, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode)
+priv fn live_txn(st: Shared<Mutex<LiveEtcdState>>, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode)
     -> etcd.pb.TxnResponse needs { etcd.tls.TlsSys, std.sys.Clock } fails { EtcdError } {
     let mode = validate_txn(checks, ops, allowed)?
-    let res = Shared.with_mutex<LiveEtcdState, Result<etcd.pb.TxnResponse, EtcdError>>(st) { mut s =>
-        let deadline = try { deadline_ms(s.tls)? } catch { err => return .Err(err) }
+    Shared.with_mutex<LiveEtcdState, etcd.pb.TxnResponse>(st) { mut s =>
+        let deadline = deadline_ms(s.tls)?
         s.rpc<etcd.pb.TxnResponse>(deadline, mode) { mut conn =>
             try conn.txn_at(checks, ops, deadline, mode)
-        }
-    }
-    match move res {
-        .Ok(v) => v,
-        .Err(err) => fail err,
+        }?
     }
 }
 
@@ -703,47 +699,26 @@ pub layer Etcd.Live: EtcdRead, EtcdWrite, EtcdLiveCtrl needs { etcd.tls.TlsSys, 
     }
 
     fn connect_now() fails { EtcdError } {
-        let res = Shared.with_mutex<LiveEtcdState, Result<(), EtcdError>>(st) { mut s =>
-            try {
-                let deadline = deadline_ms(s.tls)?
-                let c = s.checkout(deadline)?
-                s.checkin(move c)
-                .Ok(())
-            } catch {
-                err => .Err(err),
-            }
-        }
-        match move res {
-            .Ok(_) => (),
-            .Err(err) => fail err,
+        Shared.with_mutex<LiveEtcdState, ()>(st) { mut s =>
+            let deadline = deadline_ms(s.tls)?
+            let c = s.checkout(deadline)?
+            s.checkin(move c)
         }
     }
 
     fn get(key: str) -> etcd.pb.RangeResponse fails { EtcdError } {
         check_key(key)?
-        let res = Shared.with_mutex<LiveEtcdState, Result<etcd.pb.RangeResponse, EtcdError>>(st) { mut s =>
-            try {
-                let deadline = deadline_ms(s.tls)?
-                let page = s.range(key, b"", 1, 0, .Values, deadline)?
-                check_range(page, key, b"", 1, 0)?
-                .Ok(move page)
-            } catch {
-                err => .Err(err),
-            }
-        }
-        match move res {
-            .Ok(page) => page,
-            .Err(err) => fail err,
+        Shared.with_mutex<LiveEtcdState, etcd.pb.RangeResponse>(st) { mut s =>
+            let deadline = deadline_ms(s.tls)?
+            let page = s.range(key, b"", 1, 0, .Values, deadline)?
+            check_range(page, key, b"", 1, 0)?
+            move page
         }
     }
 
     fn get_page(prefix: str, cursor: PageCursor, limit: i64) -> KeyPage fails { EtcdError } {
-        let res = Shared.with_mutex<LiveEtcdState, Result<KeyPage, EtcdError>>(st) { mut s =>
-            try { .Ok(s.get_page(prefix, cursor, limit)?) } catch { err => .Err(err) }
-        }
-        match move res {
-            .Ok(page) => page,
-            .Err(err) => fail err,
+        Shared.with_mutex<LiveEtcdState, KeyPage>(st) { mut s =>
+            s.get_page(prefix, cursor, limit)?
         }
     }
 

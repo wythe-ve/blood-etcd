@@ -39,19 +39,20 @@ def launch():
     fixtures = SCRIPT.parent
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
-        src = root / "src"
-        src.mkdir()
+        work = root / "package"
+        src = work / "src"
+        src.mkdir(parents=True)
         shutil.copyfile(fixtures.parent / "src" / "tls_ffi.blood", src / "tls_ffi.blood")
         for name in ("tls_interop_tests.blood", "tls_interop.blood"):
             shutil.copyfile(fixtures / name, src / name)
-        shutil.copyfile(fixtures / "tls_package.blood", root / "package.blood")
+        shutil.copyfile(fixtures / "tls_package.blood", work / "package.blood")
         for name in ("etcd_tls.c", "tls_observers.c"):
-            shutil.copyfile(fixtures / name, root / name)
+            shutil.copyfile(fixtures / name, work / name)
 
-        issue(root, "client", "client.etcd.test")
+        issue(work, "client", "client.etcd.test")
         openssl("pkcs8", "-topk8", "-in", "client.key", "-out", "encrypted.key",
-                "-passout", "pass:secret", cwd=root)
-        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1", ETCD_TLS_PEER=str(SCRIPT))
+                "-passout", "pass:secret", cwd=work)
+        env = dict(os.environ, BLOOD_DB=str(root / "blood-db"), BLOOD_NO_VERDICT_CACHE="1", ETCD_TLS_PEER=str(SCRIPT))
         for args in (
             ("--all-errors", "check"),
             # The etcd package lints the TLS bindings with their production callers.
@@ -59,7 +60,7 @@ def launch():
             ("build", "etcd.tls_interop.main", "-o", "tls-input"),
             ("test", "src/tls_interop_tests.blood"),
         ):
-            subprocess.run(("blood", "--no-color", *args), cwd=root, env=env, check=True)
+            subprocess.run(("blood", "--no-color", *args), cwd=work, env=env, check=True)
 
 
 def serve(raw, context, mode):

@@ -128,7 +128,7 @@ pub fn encode_delete_request(key: [u8], range_end: [u8]) -> Vec<u8> {
     w.finish()
 }
 
-fn encode_compare(cmp: Compare) -> Vec<u8> {
+priv fn encode_compare(cmp: Compare) -> Vec<u8> {
     let w = proto.Writer.new()
     // result = EQUAL (0) is proto3 default, omitted
     match cmp.target {
@@ -151,7 +151,7 @@ fn encode_compare(cmp: Compare) -> Vec<u8> {
     w.finish()
 }
 
-fn encode_txn_op(op: TxnOp) -> Vec<u8> {
+priv fn encode_txn_op(op: TxnOp) -> Vec<u8> {
     let w = proto.Writer.new()
     match op {
         .Put { key, value } => {
@@ -192,7 +192,7 @@ pub fn encode_txn_request(checks: [Compare], ops: [TxnOp]) -> Vec<u8> {
 
 // --- Response decoders (backed by pkg/proto) ---
 
-fn from_proto_err(e: proto.Error) -> PbError {
+priv fn from_proto_err(e: proto.Error) -> PbError {
     let limited = match e.fault {
         .MessageTooLarge { .. } | .DepthLimit { .. } | .FieldLimit { .. } => true,
         _ => false,
@@ -200,7 +200,7 @@ fn from_proto_err(e: proto.Error) -> PbError {
     PbError { message: std.text.show(e), resource_exhausted: limited }
 }
 
-fn decode_response_header_reader(mut r: proto.Reader, src: [u8]) -> ResponseHeader fails { proto.Error } {
+priv fn decode_response_header_reader(mut r: proto.Reader, src: [u8]) -> ResponseHeader fails { proto.Error } {
     let h = ResponseHeader {}
     while r.next(src)? is .Some(f) {
         match f.number() {
@@ -214,7 +214,7 @@ fn decode_response_header_reader(mut r: proto.Reader, src: [u8]) -> ResponseHead
     h
 }
 
-fn decode_key_value_reader(mut r: proto.Reader, src: [u8]) -> KeyValue fails { proto.Error } {
+priv fn decode_key_value_reader(mut r: proto.Reader, src: [u8]) -> KeyValue fails { proto.Error } {
     let kv = KeyValue {}
     while r.next(src)? is .Some(f) {
         match f.number() {
@@ -248,7 +248,7 @@ pub fn decode_key_value(src: [u8]) -> KeyValue fails { PbError } {
     }
 }
 
-fn decode_range_reader(mut r: proto.Reader, src: [u8]) -> RangeResponse fails { proto.Error } {
+priv fn decode_range_reader(mut r: proto.Reader, src: [u8]) -> RangeResponse fails { proto.Error } {
     let out = RangeResponse {}
     while r.next(src)? is .Some(f) {
         match f.number() {
@@ -295,7 +295,7 @@ pub fn decode_status_header(src: [u8]) -> ResponseHeader fails { PbError } {
     }
 }
 
-fn read_response_op(mut r: proto.Reader, src: [u8], mut ranges: Vec<RangeResponse>) -> u32 fails { proto.Error } {
+priv fn read_response_op(mut r: proto.Reader, src: [u8], mut ranges: Vec<RangeResponse>) -> u32 fails { proto.Error } {
     let kind: u32 = 0
     while r.next(src)? is .Some(f) {
         let n = f.number()
@@ -316,7 +316,7 @@ fn read_response_op(mut r: proto.Reader, src: [u8], mut ranges: Vec<RangeRespons
     kind
 }
 
-fn txn_op_kind(op: TxnOp) -> u32 {
+priv fn txn_op_kind(op: TxnOp) -> u32 {
     match op {
         .Range { .. } | .RangePrefix { .. } => 1u32,
         .Put { .. } => 2u32,

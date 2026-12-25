@@ -147,7 +147,7 @@ def live(root):
     work = root / "package"
     pki = root / "pki"
     copy_package(work)
-    blood_env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1", TMPDIR=str(root))
+    blood_env = dict(os.environ, BLOOD_DB=str(root / "blood-db"), BLOOD_NO_VERDICT_CACHE="1", TMPDIR=str(root))
     # Resolve the locked dependencies and typecheck before starting the server.
     for args in (("pkg", "fetch"), ("check",)):
         subprocess.run(

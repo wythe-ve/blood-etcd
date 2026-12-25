@@ -1,7 +1,7 @@
 namespace example
 
 // The reader can use either provider. It cannot write, and never prints secrets.
-fn describe(key: str) -> str needs { etcd.EtcdRead } fails { etcd.EtcdError } {
+priv fn describe(key: str) -> str needs { etcd.EtcdRead } fails { etcd.EtcdError } {
     let .Some(row) = etcd.get(key)? else { return "Key not found" }
     "Revision ${row.mod_revision}, ${row.value.len()} bytes"
 }
@@ -16,7 +16,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
                 let saved = etcd.replace("demo/color", rev, b"blue")?
                 let stale = etcd.replace("demo/color", rev, b"green")?
                 let info = describe("demo/color")?
-                std.sys.Stdio.write_out("Updated: ${saved.succeeded}, stale update accepted: ${stale.succeeded}\n${info}\n")?
+                std.sys.Stdio.write_out_no_sigpipe("Updated: ${saved.succeeded}, stale update accepted: ${stale.succeeded}\n${info}\n")?
             }
         } else if args.len() == 3 {
             provide { etcd.tls.TlsSys, etcd.Etcd.Live } {
@@ -25,7 +25,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
                     ca_path: "${dir}/ca.crt", cert_path: "${dir}/client.crt", key_path: "${dir}/client.key",
                 })
                 let info = describe(args[1])?
-                std.sys.Stdio.write_out("${info}\n")?
+                std.sys.Stdio.write_out_no_sigpipe("${info}\n")?
             }
         } else {
             std.sys.Stdio.eprintln("usage: blood run [-- HTTPS_ENDPOINT KEY CERT_DIRECTORY]")

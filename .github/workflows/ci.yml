@@ -30,8 +30,8 @@ jobs:
           ETCD_SHA256: ${{ matrix.sha256 }}
         working-directory: ${{ runner.temp }}
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/37743b769c9addf5c6ed0357caede6d6e8979992/tools/install/install.sh -o install.sh
-          sh install.sh --version 0.0.21
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/f3fc22cb0beab5bef698feaf274a7d472deb61af/tools/install/install.sh -o install.sh
+          sh install.sh --version 0.0.23
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           archive="etcd-$ETCD_VERSION-linux-amd64"
           curl -fsSL "https://github.com/etcd-io/etcd/releases/download/$ETCD_VERSION/$archive.tar.gz" -o etcd.tar.gz

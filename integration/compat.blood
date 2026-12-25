@@ -2,11 +2,11 @@
 // and etcd-io/etcd tests/integration/clientv3/{kv,txn}_test.go.
 namespace etcd.compat
 
-fn eq(row: etcd.pb.KeyValue, key: str, value: str) -> bool {
+priv fn eq(row: etcd.pb.KeyValue, key: str, value: str) -> bool {
     std.bytes.eq(row.key.view_of(), key) && std.bytes.eq(row.value.view_of(), value)
 }
 
-fn range_metadata() -> bool needs { etcd.Etcd } fails { etcd.EtcdError } {
+priv fn range_metadata() -> bool needs { etcd.Etcd } fails { etcd.EtcdError } {
     let base = etcd.EtcdRead.get("a")?.header.revision
     for key in ["a", "b", "c", "c", "c", "foo", "foo/abc", "fop"] {
         let _ = etcd.put(key, b"")?
@@ -25,7 +25,7 @@ fn range_metadata() -> bool needs { etcd.Etcd } fails { etcd.EtcdError } {
     true
 }
 
-fn reads(which: str) -> bool needs { etcd.Etcd } fails { etcd.EtcdError } {
+priv fn reads(which: str) -> bool needs { etcd.Etcd } fails { etcd.EtcdError } {
     for value in ["10", "11", "20", "21"] { let _ = etcd.put("get${value}", value)? }
     if which == "exact" {
         let r = etcd.EtcdRead.get("get11")?
@@ -39,7 +39,7 @@ fn reads(which: str) -> bool needs { etcd.Etcd } fails { etcd.EtcdError } {
     r.more && r.kvs.len() == 2 && eq(r.kvs[0], "get11", "11") && eq(r.kvs[1], "get20", "20")
 }
 
-fn transactions(which: str) -> bool needs { etcd.Etcd } fails { etcd.EtcdError } {
+priv fn transactions(which: str) -> bool needs { etcd.Etcd } fails { etcd.EtcdError } {
     if which == "txn" {
         let _ = etcd.put("txn01", b"01")?
         let cond = [etcd.pb.Compare { key: b"txn01", target: .Value(b"01") }]
@@ -71,7 +71,7 @@ fn transactions(which: str) -> bool needs { etcd.Etcd } fails { etcd.EtcdError }
     } }
 }
 
-fn message_sizes(which: str) -> bool needs { etcd.Etcd, std.sys.Stdio } fails { etcd.EtcdError } {
+priv fn message_sizes(which: str) -> bool needs { etcd.Etcd, std.sys.Stdio } fails { etcd.EtcdError } {
     if which == "default_recv" {
         return try { let _ = etcd.get("large")?; false } catch { e => e.grpc_code == 8 && !e.ambiguous }
     }
@@ -96,7 +96,7 @@ fn message_sizes(which: str) -> bool needs { etcd.Etcd, std.sys.Stdio } fails { 
     eq(row, which, value)
 }
 
-fn faults(which: str) -> bool needs { etcd.Etcd, std.sys.Stdio } fails { etcd.EtcdError, std.sys.IoError } {
+priv fn faults(which: str) -> bool needs { etcd.Etcd, std.sys.Stdio } fails { etcd.EtcdError, std.sys.IoError } {
     let _ = etcd.put("before", b"1")?
     std.sys.Stdio.write_out("armed\n")?
     let _ = std.sys.Stdio.read_all_bytes(10)?
@@ -127,7 +127,7 @@ fn faults(which: str) -> bool needs { etcd.Etcd, std.sys.Stdio } fails { etcd.Et
     }
 }
 
-fn exercise(which: str) -> bool needs { etcd.Etcd, std.sys.Stdio } fails { etcd.EtcdError, std.sys.IoError } {
+priv fn exercise(which: str) -> bool needs { etcd.Etcd, std.sys.Stdio } fails { etcd.EtcdError, std.sys.IoError } {
     match which {
         "range" => range_metadata()?,
         "exact" | "prefix" | "limited" => reads(which)?,

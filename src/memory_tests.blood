@@ -48,7 +48,7 @@ test "Etcd.Memory rolls back a transaction with an invalid later key" {
     }
 }
 
-fn assert_page(page: KeyPage, expected: [str], count: i64, opposite: bool) {
+priv fn assert_page(page: KeyPage, expected: [str], count: i64, opposite: bool) {
     assert page.opposite == opposite
     assert page.range.count == count
     assert page.range.kvs.len() == expected.len()

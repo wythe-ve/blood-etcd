@@ -24,10 +24,10 @@ test "advance a job only if the observed state is still current" {
 
 ## Try it
 
-Use Linux with [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21), Clang 16+ and OpenSSL development headers (`libssl-dev` on Debian). No server or certificates needed for the in-memory examples.
+Use Linux with [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Clang 16+ and OpenSSL development headers (`libssl-dev` on Debian). No server or certificates needed for the in-memory examples.
 
 ```sh
-git clone --branch v0.4.0 https://github.com/wythe-ve/blood-etcd.git
+git clone --branch v0.5.0 https://github.com/wythe-ve/blood-etcd.git
 cd blood-etcd/examples
 blood pkg lock
 blood run
@@ -75,7 +75,7 @@ Each page uses one revision across its internal requests. Separate page calls ca
 
 ## Why C?
 
-Mutual TLS requires the client to present its own certificate. [Blood 0.0.21’s TLS library](https://github.com/anomalyco/blood/blob/v0.0.21/pkg/tls/README.md) can verify the server but cannot authenticate the client with a certificate. Its authors also describe it as unaudited and advise against production use.
+Mutual TLS requires the client to present its own certificate. [Blood 0.0.23’s TLS library](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/tls/README.md) can verify the server but cannot authenticate the client with a certificate. Its authors also describe it as unaudited and advise against production use.
 
 The [C transport](c/etcd_tls.c) uses Linux sockets and OpenSSL for mutual TLS and HTTP/2 negotiation via ALPN. Blood implements the etcd protocol, transactions and [memory backend](src/memory.blood).
 

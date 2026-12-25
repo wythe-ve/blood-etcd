@@ -23,13 +23,13 @@ pub struct MemKv {
     priv scope: Option<ReadBatch> = .None,
 }
 
-fn MemKv.header(m: MemKv) -> etcd.pb.ResponseHeader {
+priv fn MemKv.header(m: MemKv) -> etcd.pb.ResponseHeader {
     etcd.pb.ResponseHeader { revision: m.revision, cluster_id: m.cluster }
 }
 
 // A missing key is evidence of absence only inside a fully captured range.
 // This applies to reads, mutations and comparisons (especially Version == 0).
-fn MemKv.covers(m: MemKv, key: [u8], prefix: bool) -> bool {
+priv fn MemKv.covers(m: MemKv, key: [u8], prefix: bool) -> bool {
     let .Some(scope) = m.scope else { return true }
     for range in scope.ops() {
         match range {
@@ -45,7 +45,7 @@ fn MemKv.covers(m: MemKv, key: [u8], prefix: bool) -> bool {
     false
 }
 
-fn outside_image() -> EtcdError { etcd_err(false, 9, "key outside the captured etcd snapshot") }
+priv fn outside_image() -> EtcdError { etcd_err(false, 9, "key outside the captured etcd snapshot") }
 
 /// No live connection or writer crosses this boundary. The image owns all
 /// read bytes, including the identity and versions used for subsequent CAS.
@@ -55,7 +55,7 @@ pub fn Image.revision(image: Image) -> i64 { image.data.revision }
 
 pub fn Image.cluster(image: Image) -> ClusterId { image.data.cluster }
 
-fn image_from(move reads: ReadBatch, move reply: etcd.pb.TxnResponse) -> Image fails { EtcdError } {
+priv fn image_from(move reads: ReadBatch, move reply: etcd.pb.TxnResponse) -> Image fails { EtcdError } {
     let .Some(cluster) = ClusterId.check(reply.header.cluster_id) else {
         fail etcd_err(false, 13, "missing etcd snapshot cluster")
     }
@@ -104,11 +104,11 @@ pub fn MemKv.new() -> MemKv {
     MemKv { cluster: 1 }
 }
 
-fn bytes_eq(a: [u8], b: [u8]) -> bool {
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
     std.bytes.eq(a, b)
 }
 
-fn kv_of(key: str, entry: MemEntry) -> etcd.pb.KeyValue {
+priv fn kv_of(key: str, entry: MemEntry) -> etcd.pb.KeyValue {
     etcd.pb.KeyValue {
         key: etcd.pb.str_bytes(key),
         create_revision: entry.create_revision,
@@ -140,7 +140,7 @@ pub fn MemKv.get_page(m: MemKv, prefix: str, cursor: PageCursor, limit: i64) -> 
     .Ok(m.page(prefix, cursor, limit))
 }
 
-fn MemKv.page(m: MemKv, prefix: str, cursor: PageCursor, limit: i64) -> KeyPage {
+priv fn MemKv.page(m: MemKv, prefix: str, cursor: PageCursor, limit: i64) -> KeyPage {
     let keys = m.entries.keys()
     keys.sort()
     let start: u64 = 0
@@ -194,7 +194,7 @@ fn MemKv.page(m: MemKv, prefix: str, cursor: PageCursor, limit: i64) -> KeyPage 
     }
 }
 
-fn key_text(key: [u8]) -> str fails { EtcdError } {
+priv fn key_text(key: [u8]) -> str fails { EtcdError } {
     try {
         etcd.pb.bytes_to_str(key)?
     } catch {
@@ -202,9 +202,9 @@ fn key_text(key: [u8]) -> str fails { EtcdError } {
     }
 }
 
-fn request_too_large() -> EtcdError { etcd_err(false, 3, "etcdserver: request is too large") }
+priv fn request_too_large() -> EtcdError { etcd_err(false, 3, "etcdserver: request is too large") }
 
-fn MemoryLimits.check_txn(limits: MemoryLimits, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp]) fails { EtcdError } {
+priv fn MemoryLimits.check_txn(limits: MemoryLimits, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp]) fails { EtcdError } {
     if checks.len() > limits.max_txn_ops || ops.len() > limits.max_txn_ops {
         fail etcd_err(false, 3, "etcdserver: too many operations in txn request")
     }
@@ -250,7 +250,7 @@ fn MemoryLimits.check_txn(limits: MemoryLimits, checks: [etcd.pb.Compare], ops: 
     }
 }
 
-fn MemKv.run_txn(mut m: MemKv, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode) -> etcd.pb.TxnResponse fails { EtcdError } {
+priv fn MemKv.run_txn(mut m: MemKv, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode) -> etcd.pb.TxnResponse fails { EtcdError } {
     m.limits.check_txn(checks, ops)?
     let mode = validate_txn(checks, ops, allowed)?
     let keys: Vec<str> = []
@@ -309,10 +309,10 @@ fn MemKv.run_txn(mut m: MemKv, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], 
         match ops[i] {
             .Put { value, .. } => {
                 let _ = m.entries.update_or_insert_str(key_str,
-                    || -> MemEntry {
+                    { () -> MemEntry =>
                         MemEntry { value: value.clone(), create_revision: rev, mod_revision: rev, version: 1 }
                     },
-                    |mut current: MemEntry| {
+                    { mut current: MemEntry =>
                         current.value = value.clone()
                         current.mod_revision = rev
                         current.version += 1
@@ -342,14 +342,10 @@ pub fn MemKv.txn(mut m: MemKv, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp]) 
     m.run_txn(checks, ops, .Mutating)?
 }
 
-fn memory_txn(kv: Shared<Mutex<MemKv>>, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode)
+priv fn memory_txn(kv: Shared<Mutex<MemKv>>, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode)
     -> etcd.pb.TxnResponse fails { EtcdError } {
-    let res = Shared.with_mutex<MemKv, Result<etcd.pb.TxnResponse, EtcdError>>(kv) { mut st =>
-        try { .Ok(st.run_txn(checks, ops, allowed)?) } catch { err => .Err(err) }
-    }
-    match res {
-        .Ok(v) => v,
-        .Err(e) => fail e,
+    Shared.with_mutex<MemKv, etcd.pb.TxnResponse>(kv) { mut st =>
+        st.run_txn(checks, ops, allowed)?
     }
 }
 
@@ -374,20 +370,18 @@ pub layer Etcd.Memory: EtcdRead, EtcdWrite, Rehearsal {
 
     fn get(key: str) -> etcd.pb.RangeResponse fails { EtcdError } {
         check_key(key)?
-        let read = Shared.with_mutex<MemKv, Option<etcd.pb.RangeResponse>>(kv) { mut st =>
-            if st.covers(key, false) { .Some(st.get(key)) } else { .None }
+        Shared.with_mutex<MemKv, etcd.pb.RangeResponse>(kv) { mut st =>
+            if !st.covers(key, false) { fail outside_image() }
+            st.get(key)
         }
-        let .Some(page) = move read else { fail outside_image() }
-        move page
     }
 
     fn get_page(prefix: str, cursor: PageCursor, limit: i64) -> KeyPage fails { EtcdError } {
-        let res = Shared.with_mutex<MemKv, Result<KeyPage, EtcdError>>(kv) { mut st =>
-            st.get_page(prefix, cursor, limit)
-        }
-        match res {
-            .Ok(v) => v,
-            .Err(e) => fail e,
+        Shared.with_mutex<MemKv, KeyPage>(kv) { mut st =>
+            match st.get_page(prefix, cursor, limit) {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
         }
     }
 

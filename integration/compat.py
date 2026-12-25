@@ -33,7 +33,7 @@ def build_consumer(root):
     copy_package(work)
     shutil.copyfile(SOURCE / "integration/compat.blood", work / "src/compat.blood")
     executable = work / "compat"
-    env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1", TMPDIR=str(root))
+    env = dict(os.environ, BLOOD_DB=str(root / "blood-db"), BLOOD_NO_VERDICT_CACHE="1", TMPDIR=str(root))
     for args in (("pkg", "fetch"), ("build", "etcd.compat.main", "-o", str(executable))):
         subprocess.run(("blood", "--no-color", *args), cwd=work, env=env,
                        stdin=subprocess.DEVNULL, check=True, timeout=180)
