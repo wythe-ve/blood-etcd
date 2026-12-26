@@ -66,7 +66,13 @@ pub enum TxnOp {
 }
 
 /// Computes etcd's `range_end` for a prefix scan of `key`.
-pub fn prefix_end(key: [u8]) -> Vec<u8> {
+pub fn prefix_end(key: [u8]) -> Vec<u8>
+    ensures { end => end.len() > 0
+        && ((key.len() == 0 && end.len() == 1 && end[0] == 0u8)
+            || (key.len() > 0 && end.len() <= key.len()
+                && ((end.len() == 1 && end[0] == 0u8 && key[0] == 255u8)
+                    || (key[end.len() - 1] < 255u8 && end[end.len() - 1] == key[end.len() - 1] + 1u8)))) }
+{
     loop (i: u64 = key.len()) {
         if i == 0 { return [0u8] }
         let pos = i - 1
@@ -268,7 +274,9 @@ priv fn decode_range_reader(mut r: proto.Reader, src: [u8]) -> RangeResponse fai
     out
 }
 
-pub fn decode_range_response(src: [u8], max_bytes: u64 = 4_194_304) -> RangeResponse fails { PbError } {
+pub fn decode_range_response(src: [u8], max_bytes: u64 = 4_194_304) -> RangeResponse fails { PbError }
+    ensures { r => r.header.revision > 0 }
+{
     let out = try {
         let r = proto.Reader.new(src, proto.Options { max_message_bytes: max_bytes })?
         decode_range_reader(mut r, src)?
@@ -316,7 +324,9 @@ priv fn read_response_op(mut r: proto.Reader, src: [u8], mut ranges: Vec<RangeRe
     kind
 }
 
-priv fn txn_op_kind(op: TxnOp) -> u32 {
+priv fn txn_op_kind(op: TxnOp) -> u32
+    ensures { kind => kind >= 1u32 && kind <= 3u32 }
+{
     match op {
         .Range { .. } | .RangePrefix { .. } => 1u32,
         .Put { .. } => 2u32,
@@ -324,7 +334,11 @@ priv fn txn_op_kind(op: TxnOp) -> u32 {
     }
 }
 
-pub fn decode_txn_response(src: [u8], ops: [TxnOp], max_bytes: u64 = 4_194_304) -> TxnResponse fails { PbError } {
+pub fn decode_txn_response(src: [u8], ops: [TxnOp], max_bytes: u64 = 4_194_304) -> TxnResponse fails { PbError }
+    ensures { r => r.header.revision > 0
+        && (r.succeeded || r.range_results.len() == 0)
+        && r.range_results.len() <= ops.len() }
+{
     let out = TxnResponse {}
     let n: u64 = 0
     let invalid_op = false

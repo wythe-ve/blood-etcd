@@ -55,7 +55,9 @@ pub fn Image.revision(image: Image) -> i64 { image.data.revision }
 
 pub fn Image.cluster(image: Image) -> ClusterId { image.data.cluster }
 
-priv fn image_from(move reads: ReadBatch, move reply: etcd.pb.TxnResponse) -> Image fails { EtcdError } {
+priv fn image_from(move reads: ReadBatch, move reply: etcd.pb.TxnResponse) -> Image fails { EtcdError }
+    ensures { img => img.data.revision > 0 && img.data.scope is .Some(_) }
+{
     let .Some(cluster) = ClusterId.check(reply.header.cluster_id) else {
         fail etcd_err(false, 13, "missing etcd snapshot cluster")
     }
@@ -119,7 +121,9 @@ priv fn kv_of(key: str, entry: MemEntry) -> etcd.pb.KeyValue {
     }
 }
 
-pub fn MemKv.get(m: MemKv, key: str) -> etcd.pb.RangeResponse {
+pub fn MemKv.get(m: MemKv, key: str) -> etcd.pb.RangeResponse
+    ensures { r => r.kvs.len() <= 1 && r.count == r.kvs.len().to_i64() && !r.more && r.header.revision == m.revision }
+{
     let kvs: Vec<etcd.pb.KeyValue> = []
     match m.entries.get_view(key) {
         .Some(entry) => kvs.push(kv_of(key, entry)),
@@ -140,7 +144,13 @@ pub fn MemKv.get_page(m: MemKv, prefix: str, cursor: PageCursor, limit: i64) -> 
     .Ok(m.page(prefix, cursor, limit))
 }
 
-priv fn MemKv.page(m: MemKv, prefix: str, cursor: PageCursor, limit: i64) -> KeyPage {
+priv fn MemKv.page(m: MemKv, prefix: str, cursor: PageCursor, limit: i64) -> KeyPage
+    requires limit > 0
+    ensures { page => page.range.kvs.len().to_i64() <= limit
+        && page.range.count >= page.range.kvs.len().to_i64()
+        && page.range.more == (page.range.count > page.range.kvs.len().to_i64())
+        && (!(cursor is .First) || !page.opposite) }
+{
     let keys = m.entries.keys()
     keys.sort()
     let start: u64 = 0
@@ -250,7 +260,11 @@ priv fn MemoryLimits.check_txn(limits: MemoryLimits, checks: [etcd.pb.Compare], 
     }
 }
 
-priv fn MemKv.run_txn(mut m: MemKv, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode) -> etcd.pb.TxnResponse fails { EtcdError } {
+priv fn MemKv.run_txn(mut m: MemKv, checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode) -> etcd.pb.TxnResponse fails { EtcdError }
+    ensures { r => r.header.revision == m.revision
+        && (r.succeeded || r.range_results.len() == 0)
+        && r.range_results.len() <= ops.len() }
+{
     m.limits.check_txn(checks, ops)?
     let mode = validate_txn(checks, ops, allowed)?
     let keys: Vec<str> = []

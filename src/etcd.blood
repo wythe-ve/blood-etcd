@@ -69,7 +69,9 @@ pub struct Endpoint {
 
 /// Parses an `https://host:port` (or `https://[ipv6]:port`) endpoint via `std.url`.
 /// Plain `http://` is refused because this client requires mutual TLS.
-pub fn parse_https_endpoint(url: str) -> Endpoint fails { EtcdError } {
+pub fn parse_https_endpoint(url: str) -> Endpoint fails { EtcdError }
+    ensures { ep => ep.host.len() > 0 && ep.port > 0u16 && ep.authority.len() > 0 }
+{
     if !url.starts_with("https://") {
         fail etcd_err(false, 3, "TLS required")
     }
@@ -150,7 +152,9 @@ priv fn clock_ms() -> i64 needs { std.sys.Clock } {
     (std.sys.Clock.now() / 1_000_000u64).to_i64()
 }
 
-priv fn remaining_ms(deadline: i64, outcome: CommitOutcome) -> i64 needs { std.sys.Clock } fails { EtcdError } {
+priv fn remaining_ms(deadline: i64, outcome: CommitOutcome) -> i64 needs { std.sys.Clock } fails { EtcdError }
+    ensures { rem => rem > 0 }
+{
     let remaining = deadline - clock_ms()
     if remaining <= 0 {
         fail from_status(grpc.Status.deadline_exceeded("etcd RPC timed out"), outcome)
@@ -241,7 +245,9 @@ priv fn EtcdConn.verify_cluster(mut c: EtcdConn, header: etcd.pb.ResponseHeader,
     c.cluster_id = received
 }
 
-priv fn h2_reset_err(code: u32, outcome: CommitOutcome) -> EtcdError {
+priv fn h2_reset_err(code: u32, outcome: CommitOutcome) -> EtcdError
+    ensures { err => !(code == 7u32 && err.ambiguous) }
+{
     // REFUSED_STREAM guarantees the server did not process the request.
     from_status(grpc.Status.h2_reset(code), if code == 7u32 { .Known } else { outcome })
 }
@@ -421,7 +427,9 @@ priv fn byte_less(a: [u8], b: [u8]) -> bool {
     a.len() < b.len()
 }
 
-priv fn check_range(page: etcd.pb.RangeResponse, start: [u8], end: [u8], limit: i64, revision: i64) fails { EtcdError } {
+priv fn check_range(page: etcd.pb.RangeResponse, start: [u8], end: [u8], limit: i64, revision: i64) fails { EtcdError }
+    requires start.len() > 0 && limit > 0 && revision >= 0
+{
     let n = page.kvs.len().to_i64()
     if n > limit || page.more != (page.count > n) || page.count < n
         || (page.more && (n != limit || end.len() == 0)) || page.header.revision < revision {
@@ -485,7 +493,11 @@ priv fn check_read_range(op: etcd.pb.TxnOp, range: etcd.pb.RangeResponse) fails 
     }
 }
 
-priv fn range_start(prefix: [u8]) -> Vec<u8> {
+priv fn range_start(prefix: [u8]) -> Vec<u8>
+    ensures { start => start.len() > 0
+        && ((prefix.len() == 0 && start.len() == 1 && start[0] == 0u8)
+            || (prefix.len() > 0 && start.len() == prefix.len())) }
+{
     // An empty prefix means the full keyspace; etcd does not accept empty keys.
     if prefix.len() == 0 { [0u8] } else { prefix.to_vec() }
 }
@@ -494,7 +506,9 @@ priv fn check_key(key: str) fails { EtcdError } {
     if key.is_empty() { fail etcd_err(false, 3, "empty etcd key") }
 }
 
-priv fn validate_txn(checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode) -> TxnMode fails { EtcdError } {
+priv fn validate_txn(checks: [etcd.pb.Compare], ops: [etcd.pb.TxnOp], allowed: TxnMode) -> TxnMode fails { EtcdError }
+    ensures { mode => !(allowed is .ReadOnly && mode is .Mutating) }
+{
     for i in 0..checks.len() {
         if checks[i].key.len() == 0 { fail etcd_err(false, 3, "empty etcd comparison key") }
     }

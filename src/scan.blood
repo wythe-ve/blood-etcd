@@ -5,7 +5,10 @@ struct PageBounds {
     end: Vec<u8>,
 }
 
-priv fn cursor_key(prefix: [u8], suffix: [u8], exclusive_start: bool) -> Vec<u8> {
+priv fn cursor_key(prefix: [u8], suffix: [u8], exclusive_start: bool) -> Vec<u8>
+    ensures { key => (!exclusive_start && key.len() == prefix.len() + suffix.len())
+        || (exclusive_start && key.len() == prefix.len() + suffix.len() + 1 && key[key.len() - 1] == 0u8) }
+{
     let extra = if exclusive_start { 1u64 } else { 0u64 }
     let key = Vec.with_capacity<u8>(prefix.len() + suffix.len() + extra)
     key.push_bytes(prefix)
@@ -41,11 +44,19 @@ struct PageScan {
     restarts: u64 = 0,
 }
 
-priv fn PageScan.next_limit(scan: PageScan) -> i64 {
+priv fn PageScan.next_limit(scan: PageScan) -> i64
+    requires scan.limit > 0 && scan.chunk_limit > 0 && scan.kvs.len().to_i64() < scan.limit
+    ensures { n => n > 0 && n <= scan.chunk_limit && n <= scan.limit - scan.kvs.len().to_i64() }
+{
     std.num.min<i64>(scan.chunk_limit, scan.limit - scan.kvs.len().to_i64())
 }
 
-fn PageScan.append(mut scan: PageScan, move page: etcd.pb.RangeResponse) -> bool fails { EtcdError } {
+fn PageScan.append(mut scan: PageScan, move page: etcd.pb.RangeResponse) -> bool fails { EtcdError }
+    requires scan.limit > 0 && scan.chunk_limit > 0 && scan.header.revision >= 0 && scan.skipped >= 0 && scan.kvs.len().to_i64() < scan.limit && scan.bounds.start.len() > 0
+    ensures { done => scan.kvs.len().to_i64() <= scan.limit
+        && scan.total >= scan.kvs.len().to_i64()
+        && (done || (scan.kvs.len().to_i64() < scan.limit && scan.bounds.start.len() > 0)) }
+{
     check_range(page, scan.bounds.start.view_of(), scan.bounds.end.view_of(), scan.next_limit(), scan.header.revision)?
     let etcd.pb.RangeResponse { header, kvs, count, more } = move page
     let seen = scan.kvs.len().to_i64()
@@ -67,18 +78,25 @@ fn PageScan.append(mut scan: PageScan, move page: etcd.pb.RangeResponse) -> bool
     done
 }
 
-fn PageScan.finish(move scan: PageScan) -> etcd.pb.RangeResponse {
+fn PageScan.finish(move scan: PageScan) -> etcd.pb.RangeResponse
+    requires scan.kvs.len().to_i64() <= scan.limit && scan.total >= scan.kvs.len().to_i64()
+    ensures { r => r.count >= r.kvs.len().to_i64() && r.more == (r.count > r.kvs.len().to_i64()) }
+{
     let PageScan { header, total, kvs, .. } = move scan
     let more = total > kvs.len().to_i64()
     etcd.pb.RangeResponse { header: move header, kvs: move kvs, count: total, more }
 }
 
-fn PageScan.recover(mut scan: PageScan, prefix: str, cursor: PageCursor, phase: etcd.pb.RangeMode, err: EtcdError) fails { EtcdError } {
-    let size = scan.next_limit()
-    if phase is .Values && err.grpc_code == 8 && size > 1 {
-        // Keep the cursor and revision; only reduce the size of this chunk.
-        scan.chunk_limit = size / 2
-        return
+fn PageScan.recover(mut scan: PageScan, prefix: str, cursor: PageCursor, phase: etcd.pb.RangeMode, err: EtcdError) fails { EtcdError }
+    requires scan.limit > 0 && scan.chunk_limit > 0 && scan.kvs.len().to_i64() <= scan.limit && (!(phase is .Values) || scan.kvs.len().to_i64() < scan.limit)
+{
+    if phase is .Values && err.grpc_code == 8 {
+        let size = scan.next_limit()
+        if size > 1 {
+            // Keep the cursor and revision; only reduce the size of this chunk.
+            scan.chunk_limit = size / 2
+            return
+        }
     }
     if err.grpc_code == 11 && err.message == "etcdserver: mvcc: required revision has been compacted"
         && scan.header.revision > 0 && scan.restarts < PAGE_COMPACTION_RESTARTS {
@@ -108,7 +126,10 @@ priv fn range_reply(move reply: Result<etcd.pb.RangeResponse, EtcdError>) -> etc
 }
 
 priv fn count_range(move reply: Result<etcd.pb.RangeResponse, EtcdError>, rev: i64)
-    -> etcd.pb.RangeResponse fails { EtcdError } {
+    -> etcd.pb.RangeResponse fails { EtcdError }
+    requires rev >= 0
+    ensures { r => r.header.revision > 0 && r.header.revision >= rev && r.count >= 0 && !r.more && r.kvs.len() == 0 }
+{
     let r = range_reply(move reply)?
     if r.header.revision <= 0 || r.header.revision < rev || r.count < 0 || r.more || r.kvs.len() != 0 {
         fail etcd_err(false, 13, "invalid etcd count-only reply")
@@ -180,7 +201,12 @@ priv fn PageScan.seek_previous(mut scan: PageScan, prefix: str,
 // absolute deadline across all chunks, count probes and snapshot restarts.
 priv fn scan_page(prefix: str, cursor: PageCursor, limit: i64,
     fetch: ([u8], [u8], i64, i64, etcd.pb.RangeMode) -> Result<etcd.pb.RangeResponse, EtcdError> from { fetch })
-    -> KeyPage fails { EtcdError } {
+    -> KeyPage fails { EtcdError }
+    ensures { page => page.range.kvs.len().to_i64() <= limit
+        && page.range.count >= page.range.kvs.len().to_i64()
+        && page.range.more == (page.range.count > page.range.kvs.len().to_i64())
+        && (!(cursor is .First) || !page.opposite) }
+{
     if limit <= 0 { fail etcd_err(false, 3, "invalid etcd page limit") }
     let scan = PageScan { bounds: page_bounds(prefix, cursor), limit }
     if cursor is .Before(_) && !byte_less(scan.bounds.start.view_of(), scan.bounds.end.view_of()) {
