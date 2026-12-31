@@ -68,7 +68,9 @@ def issue_certificates(pki):
 def copy_package(work):
     (work / "src").mkdir(parents=True)
     (work / "c").mkdir()
-    for path in ("package.blood", "package.lock", "c/etcd_tls.c"):
+    (work / "examples").mkdir()
+    for path in ("workspace.blood", "package.blood", "package.lock", "c/etcd_tls.c",
+                 "examples/package.blood", "examples/main.blood"):
         shutil.copyfile(SOURCE / path, work / path)
     for path in (SOURCE / "src").glob("*.blood"):
         if not path.name.endswith("_tests.blood"):

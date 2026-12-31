@@ -24,24 +24,34 @@ test "advance a job only if the observed state is still current" {
 
 ## Try it
 
-Use Linux with [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Clang 16+ and OpenSSL development headers (`libssl-dev` on Debian). No server or certificates needed for the in-memory examples.
+Use Linux with [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang 16+ and OpenSSL development headers (`libssl-dev` on Debian). No server or certificates needed for the in-memory examples.
 
 ```sh
-git clone --branch v0.5.0 https://github.com/wythe-ve/blood-etcd.git
+git clone --branch blood-0.0.28 https://github.com/wythe-ve/blood-etcd.git
 cd blood-etcd/examples
-blood pkg lock
-blood run
+blood pkg fetch
+blood run example.main
 blood test
 ```
 
-**Adding it to your project?** Copy `deps` and `grants` from the [example manifest](examples/package.blood) into `package.blood`, then run `blood pkg lock`. In a workspace, put the grants in `workspace.blood`. The package and namespace are both `etcd`.
+**Adding it to your project?** Declare `etcd` as a Git dependency with `allow_ffi: true` and the same `caps` as the [example manifest](examples/package.blood), add these transitive grants to `package.blood` (or `workspace.blood` in a workspace), and run `blood pkg lock`. Pin the release tag or commit that matches your Blood version. The package and namespace are both `etcd`.
+
+```blood
+grants: [
+    Grant { via: ["etcd", "grpc"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["etcd", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["etcd", "http", "schedule"], source: .Blood, caps: [.Clock] }
+    Grant { via: ["etcd", "http", "tls"], source: .Blood, caps: [.Fs] }
+    Grant { via: ["etcd", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+]
+```
 
 ## Connect to etcd
 
 From `examples/`, pass an HTTPS endpoint, a key and a directory containing `ca.crt`, `client.crt` and an unencrypted `client.key` in PEM format. The [live example](examples/main.blood) only reads the key and prints its revision and size, never its value.
 
 ```sh
-blood run -- https://127.0.0.1:2379 demo/color /path/to/certs
+blood run example.main -- https://127.0.0.1:2379 demo/color /path/to/certs
 ```
 
 `etcd.Etcd.Live` checks the server’s DNS or IP subject alternative name. Set `TlsConfig.expected_cluster_id` to require a known cluster; otherwise the first connection pins the cluster ID across reconnects. The default RPC timeout is 5 seconds.
@@ -75,9 +85,9 @@ Each page uses one revision across its internal requests. Separate page calls ca
 
 ## Why C?
 
-Mutual TLS requires the client to present its own certificate. [Blood 0.0.23’s TLS library](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/tls/README.md) can verify the server but cannot authenticate the client with a certificate. Its authors also describe it as unaudited and advise against production use.
+Mutual TLS requires the client to present its own certificate. [Blood 0.0.28’s TLS library](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/tls/README.md) is early pre-alpha and unaudited, and its authors advise against production use. Its README documents TLS 1.3-only support and no client certificate authentication; `Tls.open_client` accepts trust roots, server name, ALPN, signature schemes, a seed and a timestamp, with no client certificate or key. The new `tls.awslc` backend implements the same `Tls` service and likewise has no client certificate input.
 
-The [C transport](c/etcd_tls.c) uses Linux sockets and OpenSSL for mutual TLS and HTTP/2 negotiation via ALPN. Blood implements the etcd protocol, transactions and [memory backend](src/memory.blood).
+The [C transport](c/etcd_tls.c) uses Linux sockets and OpenSSL for TLS 1.2/1.3 mutual TLS (client certificate and key, DNS or IP subject alternative name checks) and HTTP/2 negotiation via ALPN. Blood implements the etcd protocol, transactions and [memory backend](src/memory.blood).
 
 ## Verify
 

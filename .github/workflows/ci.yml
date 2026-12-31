@@ -30,8 +30,8 @@ jobs:
           ETCD_SHA256: ${{ matrix.sha256 }}
         working-directory: ${{ runner.temp }}
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/f3fc22cb0beab5bef698feaf274a7d472deb61af/tools/install/install.sh -o install.sh
-          sh install.sh --version 0.0.23
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/c3b7430d145ebedb7248e0b92a86780d14c8c211/tools/install/install.sh -o install.sh
+          sh install.sh --version 0.0.28
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           archive="etcd-$ETCD_VERSION-linux-amd64"
           curl -fsSL "https://github.com/etcd-io/etcd/releases/download/$ETCD_VERSION/$archive.tar.gz" -o etcd.tar.gz
@@ -50,13 +50,6 @@ jobs:
         run: python3 -B integration/live.py
       - name: Check KV compatibility, limits and interrupted requests
         run: python3 -B integration/compat.py
-      - name: Install as a Git dependency and run the examples
-        if: matrix.etcd == 'v3.5.37' && github.event_name == 'push'
-        working-directory: examples
-        run: |
-          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
-            sed -i -E "s/tag: \"v[0-9.]+\"/rev: \"$GITHUB_SHA\"/" package.blood
-          fi
-          blood pkg lock
-          blood run
-          blood test
+      - name: Run the workspace examples
+        if: matrix.etcd == 'v3.5.37'
+        run: blood run example.main --frozen
