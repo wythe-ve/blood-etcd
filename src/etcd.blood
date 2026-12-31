@@ -262,7 +262,7 @@ priv fn grpc_rejection(status: grpc.Status, outcome: CommitOutcome) -> EtcdError
     from_status(status, if rejected { .Known } else { outcome })
 }
 
-priv fn check_http_reply(status: u16, content: grpc.ContentType) fails { grpc.Status } {
+priv fn check_http_reply(status: u16, content: http.h2.GrpcContentType) fails { grpc.Status } {
     if status != 200u16 { fail grpc.Status.http_fallback(status) }
     if !content.is_grpc() { fail grpc.Status.unimplemented("unsupported etcd response content type") }
 }
